@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
+	"github.com/zsweiter/hydra/internal/cluster"
+	"github.com/zsweiter/hydra/internal/rule"
 	"github.com/zsweiter/hydra/internal/scheduler"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
@@ -56,6 +58,12 @@ type Config struct {
 	// HistoryTTL deletes ended, cancelled and archived schedules
 	// older than it. Zero keeps them.
 	HistoryTTL time.Duration
+
+	// DrainTimeout is how long the batch being fired when the
+	// Service stops may still take to be delivered and claimed;
+	// past it, its occurrences are fired again later. Default
+	// 5s; negative abandons it at once.
+	DrainTimeout time.Duration
 }
 
 // Service is a running scheduler.
@@ -77,6 +85,7 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Store == nil || cfg.Deliver == nil {
 		return nil, errors.New("scheduling: Store and Deliver are required")
 	}
+
 	if cfg.Logger == nil {
 		cfg.Logger = logger.DefaultLogger
 	}
@@ -88,6 +97,9 @@ func New(cfg Config) (*Service, error) {
 	sched.SetWindow(cfg.Window, cfg.WindowLimit)
 	sched.SetFireBatch(cfg.FireBatch, cfg.ClaimConcurrency)
 	sched.SetLogger(cfg.Logger)
+	if cfg.DrainTimeout != 0 {
+		sched.SetDrainTimeout(max(cfg.DrainTimeout, 0))
+	}
 
 	id, err := domain.New()
 	if err != nil {
@@ -125,7 +137,7 @@ func (s *Service) Start(ctx context.Context) error {
 	}()
 
 	if s.cfg.SyncInterval > 0 {
-		s.every(ctx, s.cfg.SyncInterval, func() {
+		cluster.Every(ctx, &s.wg, s.cfg.SyncInterval, func() {
 			if err := s.join(ctx); err != nil {
 				s.storeErrors.Add(1)
 				s.cfg.Logger.Error(err, logger.Fields{"component": "cluster"})
@@ -135,88 +147,68 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 
 	if s.cfg.HistoryTTL > 0 {
-		s.every(ctx, min(max(s.cfg.HistoryTTL/10, time.Second), 10*time.Minute), func() { s.purge(ctx) })
+		cluster.Every(ctx, &s.wg, cluster.PurgeInterval(s.cfg.HistoryTTL), func() { s.purge(ctx) })
 	}
 	return nil
 }
 
 // Stop stops the scheduler and leaves the cluster at once, so
 // the other instances take over its shards on their next sync.
-// It does not close the store.
+// No new batch is fired; the one under way finishes within
+// DrainTimeout. Stop returns ctx's error if ctx ends first. It
+// does not close the store.
 func (s *Service) Stop(ctx context.Context) error {
 	if s.stop == nil {
 		return nil
 	}
 
 	s.stop()
-	s.wg.Wait()
-	if s.cfg.SyncInterval > 0 {
-		if _, err := s.cfg.Store.Heartbeat(ctx, s.instanceID, 0); err != nil {
-			return fmt.Errorf("leave cluster: %w", err)
-		}
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return fmt.Errorf("scheduling: stop: %w", ctx.Err())
 	}
-
+	if s.cfg.SyncInterval > 0 {
+		return s.membership().Leave(ctx)
+	}
 	return nil
 }
 
-func (s *Service) every(ctx context.Context, interval time.Duration, fn func()) {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				fn()
-			}
-		}
-	}()
+func (s *Service) membership() cluster.Membership {
+	return cluster.Membership{Store: s.cfg.Store, Scheduler: s.sched, InstanceID: s.instanceID, Interval: s.cfg.SyncInterval}
 }
 
 // join renews this instance's membership and takes its share of
 // the shards.
 func (s *Service) join(ctx context.Context) error {
-	members, err := s.cfg.Store.Heartbeat(ctx, s.instanceID, 3*s.cfg.SyncInterval)
+	j, err := s.membership().Join(ctx)
 	if err != nil {
-		return fmt.Errorf("cluster heartbeat: %w", err)
+		return err
 	}
-
 	// Logged on change only: members joining or leaving move
 	// shards, and with them the schedules this instance fires.
-	if shards := domain.OwnedShards(s.instanceID, members); s.sched.SetShards(shards) {
+	if j.Changed {
 		s.cfg.Logger.Info("shards rebalanced", logger.Fields{
-			"component": "cluster", "instance": s.instanceID, "members": len(members), "shards": len(shards),
+			"component": "cluster", "instance": s.instanceID, "members": j.Members, "shards": j.Shards,
 		})
 	}
 	return nil
 }
 
-// purgeBatch is how many records a purge deletes per round trip.
-const purgeBatch = 1000
-
 func (s *Service) purge(ctx context.Context) {
-	before := time.Now().Add(-s.cfg.HistoryTTL)
-	total := 0
-	defer func() {
-		s.purged.Add(int64(total))
-		if total > 0 {
-			s.cfg.Logger.Info("history purged", logger.Fields{"component": "purge", "deleted": total})
-		}
-	}()
-	for ctx.Err() == nil {
-		n, err := s.cfg.Store.PurgeHistory(ctx, before, purgeBatch)
-		total += n
-		if err != nil {
-			s.storeErrors.Add(1)
-			s.cfg.Logger.Error(fmt.Errorf("purge history: %w", err), logger.Fields{"component": "purge"})
-			return
-		}
-		if n < purgeBatch {
-			return
-		}
+	n, err := cluster.Purge(ctx, s.cfg.Store, s.cfg.HistoryTTL)
+	s.purged.Add(int64(n))
+	if n > 0 {
+		s.cfg.Logger.Info("history purged", logger.Fields{"component": "purge", "deleted": n})
+	}
+	if err != nil {
+		s.storeErrors.Add(1)
+		s.cfg.Logger.Error(err, logger.Fields{"component": "purge"})
 	}
 }
 
@@ -226,25 +218,25 @@ func (s *Service) purge(ctx context.Context) {
 // occurrence. Save does not call it, so callers that decide
 // what to save (versions, revisions) prepare first.
 func Prepare(schedule, prev *domain.JobSchedule, now time.Time) error {
-	return scheduler.Prepare(schedule, prev, now)
+	return rule.Prepare(schedule, prev, now)
 }
 
 // FirstAfter returns the first occurrence of rule after t, as
 // Resume needs it.
-func FirstAfter(rule domain.ScheduleRule, t time.Time) (time.Time, bool, error) {
-	c, err := scheduler.Compile(rule)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-
-	next, ok := c.Next(t.UTC())
-	return next, ok, nil
+func FirstAfter(r domain.ScheduleRule, t time.Time) (time.Time, bool, error) {
+	return rule.FirstAfter(r, t)
 }
 
-// Validate checks that a rule is well formed and parses.
-func Validate(rule domain.ScheduleRule) error {
-	_, err := scheduler.Compile(rule)
-	return err
+// Resume makes a paused schedule active again from its first
+// occurrence after now, or finished when it has none left.
+func Resume(sch *domain.JobSchedule, now time.Time) error {
+	return rule.Resume(sch, now)
+}
+
+// Validate checks that a rule is well formed, parses and can
+// match.
+func Validate(r domain.ScheduleRule) error {
+	return rule.Validate(r)
 }
 
 // Save stores prepared schedules in one round trip and makes
@@ -267,15 +259,7 @@ func (s *Service) Save(ctx context.Context, schedules []*domain.JobSchedule) ([]
 }
 
 func (s *Service) notify(sch *domain.JobSchedule) {
-	event := scheduler.EventScheduleAdded
-	switch sch.Status {
-	case domain.SchedulePaused:
-		event = scheduler.EventSchedulePaused
-	case domain.ScheduleFinished, domain.ScheduleCancelled, domain.ScheduleArchived:
-		event = scheduler.EventScheduleRemoved
-	}
-
-	s.sched.Notify(scheduler.Event{Type: event, ScheduleID: sch.ID})
+	s.sched.Notify(scheduler.EventFor(sch))
 }
 
 // Load returns the stored schedules with the given IDs; missing
@@ -286,30 +270,52 @@ func (s *Service) Load(ctx context.Context, ids []string) ([]*domain.JobSchedule
 
 // Delete removes schedules for good.
 func (s *Service) Delete(ctx context.Context, ids []string) error {
+	if err := storage.DeleteSchedules(ctx, s.cfg.Store, ids); err != nil {
+		return err
+	}
+
 	for _, id := range ids {
-		if err := s.cfg.Store.DeleteSchedule(ctx, id); err != nil {
-			return err
-		}
 		s.sched.Notify(scheduler.Event{Type: scheduler.EventScheduleRemoved, ScheduleID: id})
 	}
 
 	return nil
 }
 
-// Stats is a point-in-time view of the service: the
-// scheduler's figures (schedules in memory, catch-up backlog,
-// shards owned, occurrences claimed, claims lost to other
-// instances, deliveries retried, schedules stalled, store
-// errors) and the history records purged.
+// Stats is a point-in-time view of the service.
 type Stats struct {
-	scheduler.Stats
+	Loaded  int // schedules held in memory, backlog and those firing included
+	Backlog int // catch-up schedules still behind
+	Shards  int // shards owned
+
+	// Cumulative counts: occurrences claimed, claims lost to
+	// another instance, occurrences delivered directly, and
+	// occurrences stored as jobs after a direct delivery failed.
+	Claimed   int64
+	Lost      int64
+	Delivered int64
+	Outboxed  int64
+
+	// Without the outbox: deliveries retried, and schedules
+	// whose delivery has failed several times in a row.
+	Retried int64
+	Stalled int64
+
+	// StoreErrors counts failed storage operations (loads,
+	// syncs, claims, heartbeats, purges); each is retried.
+	StoreErrors int64
+	// Purged counts history records deleted (HistoryTTL).
 	Purged int64
 }
 
 // Stats returns the current figures. Safe to call from any
 // goroutine.
 func (s *Service) Stats() Stats {
-	st := Stats{Stats: s.sched.Stats(), Purged: s.purged.Load()}
-	st.StoreErrors += s.storeErrors.Load()
-	return st
+	st := s.sched.Stats()
+	return Stats{
+		Loaded: st.Loaded, Backlog: st.Backlog, Shards: st.Shards,
+		Claimed: st.Claimed, Lost: st.Lost, Delivered: st.Delivered, Outboxed: st.Outboxed,
+		Retried: st.Retried, Stalled: st.Stalled,
+		StoreErrors: st.StoreErrors + s.storeErrors.Load(),
+		Purged:      s.purged.Load(),
+	}
 }

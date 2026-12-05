@@ -1,9 +1,10 @@
 package contract
 
 import (
-	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +34,17 @@ func ParseDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("%q: no time after T", orig)
 	}
 
-	var total float64
+	// Exact integer arithmetic in nanoseconds: a float loses
+	// precision on long durations and wraps past MaxInt64.
+	var total uint64
+	overflow := false
+	addNs := func(v uint64) {
+		if total+v < total {
+			overflow = true
+		}
+		total += v
+	}
+
 	add := func(part, units string, unit map[byte]time.Duration) error {
 		last := -1
 		for part != "" {
@@ -45,16 +56,29 @@ func ParseDuration(s string) (time.Duration, error) {
 			if pos <= last {
 				return fmt.Errorf("%q: units out of order", orig)
 			}
+
 			last = pos
-			num := strings.Replace(part[:i], ",", ".", 1)
-			if strings.Contains(num, ".") && i+1 != len(part) {
+			num := part[:i]
+			whole, frac, hasFrac := strings.Cut(strings.Replace(num, ",", ".", 1), ".")
+			if hasFrac && i+1 != len(part) {
 				return fmt.Errorf("%q: only the last unit may have a fraction", orig)
 			}
-			n, err := strconv.ParseFloat(num, 64)
-			if err != nil || n < 0 {
-				return fmt.Errorf("%q: bad number %q", orig, part[:i])
+			if !digits(whole) || (hasFrac && !digits(frac)) {
+				return fmt.Errorf("%q: bad number %q", orig, num)
 			}
-			total += n * float64(unit[part[i]])
+			u := uint64(unit[part[i]])
+
+			w, err := strconv.ParseUint(whole, 10, 64)
+			hi, lo := bits.Mul64(w, u)
+			if err != nil || hi != 0 {
+				overflow = true
+			}
+
+			addNs(lo)
+			if hasFrac {
+				addNs(fraction(frac, u))
+			}
+
 			part = part[i+1:]
 		}
 		return nil
@@ -70,14 +94,59 @@ func ParseDuration(s string) (time.Duration, error) {
 		return 0, err
 	}
 
-	if total > math.MaxInt64 {
-		return 0, errors.New("duration too long")
+	switch {
+	case neg && !overflow && total == 1<<63:
+		return time.Duration(math.MinInt64), nil
+	case overflow || total > math.MaxInt64:
+		return 0, fmt.Errorf("%q: duration too long", orig)
 	}
-	d := time.Duration(math.Round(total))
+
+	d := time.Duration(total)
 	if neg {
 		d = -d
 	}
+
 	return d, nil
+}
+
+// fraction returns 0.<frac> units, in nanoseconds, rounded half
+// away from zero.
+func fraction(frac string, unit uint64) uint64 {
+	if len(frac) > 19 {
+		// Rare: exact, with arbitrary precision.
+		n, _ := new(big.Int).SetString(frac, 10)
+		den := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
+		n.Mul(n, new(big.Int).SetUint64(unit))
+		q, r := n.QuoRem(n, den, new(big.Int))
+		if r.Lsh(r, 1).Cmp(den) >= 0 {
+			q.Add(q, big.NewInt(1))
+		}
+		return q.Uint64() // < unit: fits
+	}
+	f, _ := strconv.ParseUint(frac, 10, 64) // at most 19 digits: fits
+	den := uint64(1)
+	for range len(frac) {
+		den *= 10
+	}
+	hi, lo := bits.Mul64(f, unit)
+	q, r := bits.Div64(hi, lo, den) // hi < den, since f < den
+	if r >= den-r {
+		q++
+	}
+	return q
+}
+
+// digits reports whether s is one or more ASCII digits.
+func digits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // FormatDuration writes d as an ISO 8601 duration, e.g.
@@ -87,30 +156,42 @@ func FormatDuration(d time.Duration) string {
 		return "PT0S"
 	}
 	var b strings.Builder
+	// The magnitude as unsigned, so the most negative duration
+	// does not overflow when negated.
+	u := uint64(d)
 	if d < 0 {
 		b.WriteByte('-')
-		d = -d
+		u = -u
 	}
 	b.WriteByte('P')
 
-	if days := d / (24 * time.Hour); days > 0 {
-		fmt.Fprintf(&b, "%dD", days)
-		d -= days * 24 * time.Hour
+	const day, hour, minute, second = uint64(24 * time.Hour), uint64(time.Hour), uint64(time.Minute), uint64(time.Second)
+	if days := u / day; days > 0 {
+		b.WriteString(strconv.FormatUint(days, 10))
+		b.WriteByte('D')
+		u %= day
 	}
-	if d == 0 {
+	if u == 0 {
 		return b.String()
 	}
 	b.WriteByte('T')
-	if h := d / time.Hour; h > 0 {
-		fmt.Fprintf(&b, "%dH", h)
-		d -= h * time.Hour
+	if h := u / hour; h > 0 {
+		b.WriteString(strconv.FormatUint(h, 10))
+		b.WriteByte('H')
+		u %= hour
 	}
-	if m := d / time.Minute; m > 0 {
-		fmt.Fprintf(&b, "%dM", m)
-		d -= m * time.Minute
+	if m := u / minute; m > 0 {
+		b.WriteString(strconv.FormatUint(m, 10))
+		b.WriteByte('M')
+		u %= minute
 	}
-	if d > 0 {
-		b.WriteString(strconv.FormatFloat(d.Seconds(), 'f', -1, 64))
+	if u > 0 {
+		b.WriteString(strconv.FormatUint(u/second, 10))
+		if frac := u % second; frac > 0 {
+			f := strings.TrimRight(fmt.Sprintf("%09d", frac), "0")
+			b.WriteByte('.')
+			b.WriteString(f)
+		}
 		b.WriteByte('S')
 	}
 

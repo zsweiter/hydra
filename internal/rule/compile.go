@@ -1,4 +1,4 @@
-package scheduler
+package rule
 
 import (
 	"fmt"
@@ -15,11 +15,20 @@ type compiledAdapter struct {
 	inner parsers.Schedule
 }
 
-func (c compiledAdapter) Next(after time.Time) (time.Time, bool) {
-	next := c.inner.Next(after)
+func (c compiledAdapter) Next(after time.Time) (next time.Time, ok bool) {
+	// A parser bug must not take the scheduler down: the
+	// schedule ends instead.
+	defer func() {
+		if recover() != nil {
+			next, ok = time.Time{}, false
+		}
+	}()
+
+	next = c.inner.Next(after)
 	if next.IsZero() {
 		return time.Time{}, false
 	}
+
 	return next, true
 }
 
@@ -115,11 +124,40 @@ func init() {
 // The returned CompiledSchedule is safe for repeated use
 // and should be cached by the Scheduler.
 func Compile(rule domain.ScheduleRule) (domain.CompiledSchedule, error) {
+	if rule.Type != domain.ScheduleCron && rule.Type != domain.ScheduleRRule {
+		return compile(rule)
+	}
+
+	k := keyOf(rule)
+	if c, ok := compiled.get(k); ok {
+		return c, nil
+	}
+
+	c, err := compile(rule)
+	if err == nil {
+		compiled.put(k, c)
+	}
+
+	return c, err
+}
+
+func compile(rule domain.ScheduleRule) (c domain.CompiledSchedule, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			c, err = nil, fmt.Errorf("compile %s rule: %v", rule.Type, p)
+		}
+	}()
+
 	if err := rule.Validate(); err != nil {
 		return nil, err
 	}
-
-	var c domain.CompiledSchedule
+	if rule.Timezone != "" {
+		// Checked for every rule type, so a schedule is accepted
+		// or rejected alike by the queue API and the bridge.
+		if _, err := parsers.LoadLocation(rule.Timezone); err != nil {
+			return nil, fmt.Errorf("invalid timezone %q: %w", rule.Timezone, err)
+		}
+	}
 
 	switch rule.Type {
 	case domain.ScheduleCron:
@@ -148,6 +186,11 @@ func Compile(rule domain.ScheduleRule) (domain.CompiledSchedule, error) {
 				start = start.In(loc)
 			}
 			sched = rs.WithDTStart(start)
+		}
+		if rs, ok := sched.(parsers.RRuleSchedule); ok {
+			if err := rs.Validate(); err != nil {
+				return nil, fmt.Errorf("compile rrule: %w", err)
+			}
 		}
 
 		c = compiledAdapter{inner: sched}

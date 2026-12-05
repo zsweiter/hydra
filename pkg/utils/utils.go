@@ -1,3 +1,7 @@
+// Package utils holds small generic helpers.
+//
+// Deprecated: unused by hydra; copy what you need. This package
+// will be removed in 0.3.0.
 package utils
 
 import "reflect"

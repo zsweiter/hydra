@@ -17,10 +17,10 @@ services:
       args:
         STORE: sqlite
     environment:
-      NATS_URL: nats://nats:4222
+      BROKER_URL: nats://nats:4222
       # Definitions are published on schedule.notification.>, in
       # their own stream; occurrences go to NOTIFICATIONS.
-      HYDRA_STREAMS: SCHEDULES
+      SCHEDULE_SOURCES: SCHEDULES
     volumes:
       - scheduler-data:/data
     depends_on:

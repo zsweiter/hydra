@@ -308,11 +308,21 @@ func (p CronParser) Parse(pattern string) (Schedule, error) {
 	var loc = time.Local
 	if strings.HasPrefix(pattern, "TZ=") || strings.HasPrefix(pattern, "CRON_TZ=") {
 		var err error
-		i := strings.Index(pattern, " ")
-		eq := strings.Index(pattern, "=")
-		if loc, err = LoadLocation(pattern[eq+1 : i]); err != nil {
-			return nil, fmt.Errorf("provided bad location %s: %v", pattern[eq+1:i], err)
+		i := strings.IndexAny(pattern, " \t")
+		if i < 0 {
+			return nil, fmt.Errorf("missing schedule after time zone in %q", pattern)
 		}
+
+		eq := strings.Index(pattern, "=")
+		name := pattern[eq+1 : i]
+		if name == "" {
+			return nil, fmt.Errorf("empty time zone in %q", pattern)
+		}
+
+		if loc, err = LoadLocation(name); err != nil {
+			return nil, fmt.Errorf("provided bad location %s: %v", name, err)
+		}
+
 		pattern = strings.TrimSpace(pattern[i:])
 	}
 
@@ -456,6 +466,7 @@ func getField(field string, r bounds) (uint64, error) {
 		}
 		bits |= bit
 	}
+
 	return bits, nil
 }
 

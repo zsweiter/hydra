@@ -10,11 +10,11 @@ event: they never see definitions, so they need no filtering.
 Each client has a small module implementing the contract with no extra
 dependencies, which you can copy into your project:
 
-| Language | Contract module | Producer | Consumer | Broker client |
-|---|---|---|---|---|
-| Go | [`github.com/zsweiter/hydra/contract`](../../contract) | [producer](../nats-scheduler/producer/main.go) | [consumer](../nats-scheduler/consumer/main.go) | `nats.go` |
-| Rust | [`src/contract.rs`](rust/src/contract.rs) | [producer](rust/src/bin/producer.rs) | [consumer](rust/src/bin/consumer.rs) | `async-nats` |
-| Node.js | [`hydra.mjs`](node/hydra.mjs) | [producer](node/producer.mjs) | [consumer](node/consumer.mjs) | `@nats-io/jetstream` |
+| Language | Contract module                                        | Producer                                       | Consumer                                       | Broker client        |
+| -------- | ------------------------------------------------------ | ---------------------------------------------- | ---------------------------------------------- | -------------------- |
+| Go       | [`github.com/zsweiter/hydra/contract`](../../contract) | [producer](../nats-scheduler/producer/main.go) | [consumer](../nats-scheduler/consumer/main.go) | `nats.go`            |
+| Rust     | [`src/contract.rs`](rust/src/contract.rs)              | [producer](rust/src/bin/producer.rs)           | [consumer](rust/src/bin/consumer.rs)           | `async-nats`         |
+| Node.js  | [`hydra.mjs`](node/hydra.mjs)                          | [producer](node/producer.mjs)                  | [consumer](node/consumer.mjs)                  | `@nats-io/jetstream` |
 
 Every producer creates two streams, `NOTIFICATIONS` (`notification.>`, the
 events and occurrences) and `SCHEDULES` (`schedule.notification.>`, the
@@ -39,7 +39,7 @@ language (they interoperate: the contract is the same).
 ```bash
 docker run -d --name nats -p 4222:4222 nats:2.15.1-alpine -js
 make scheduler-sqlite
-HYDRA_STREAMS=SCHEDULES HYDRA_STORE=sqlite:hydra.db ./bin/hydra-scheduler-sqlite &
+SCHEDULE_SOURCES=SCHEDULES STORE=sqlite:hydra.db ./bin/hydra-scheduler-sqlite &
 ```
 
 hydra-scheduler waits for `SCHEDULES` to exist; the producers create it. As a
@@ -66,7 +66,7 @@ node producer.mjs
 Then inspect a schedule and its revisions:
 
 ```bash
-HYDRA_STORE=sqlite:hydra.db ./bin/hydra-scheduler-sqlite schedule notification.adherence adherence-p-001
+STORE=sqlite:hydra.db ./bin/hydra-scheduler-sqlite schedule notification.adherence adherence-p-001
 ```
 
 ## Writing your own

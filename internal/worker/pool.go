@@ -208,7 +208,10 @@ func (p *Pool) processJob(job *domain.Job) {
 	defer func() {
 		if r := recover(); r != nil {
 			err := fmt.Errorf("panic in handler: %v", r)
-			p.storage.FailJob(context.Background(), job, err)
+			result, _ := p.storage.FailJob(context.Background(), job, err)
+			if result.Action == storage.FailActionRetry && p.onRetry != nil {
+				p.onRetry(result.NextRunAt)
+			}
 		}
 	}()
 
@@ -223,9 +226,12 @@ func (p *Pool) processJob(job *domain.Job) {
 		return
 	}
 
-	stopHeartbeat := p.heartbeat(job.ID)
-	err := worker(ctx, job)
-	stopHeartbeat()
+	// The heartbeat stops however the handler returns, a panic
+	// included: otherwise it would extend the lease forever.
+	err := func() error {
+		defer p.heartbeat(job.ID)()
+		return worker(ctx, job)
+	}()
 
 	if err == nil {
 		p.acks <- job.ID
@@ -239,29 +245,39 @@ func (p *Pool) processJob(job *domain.Job) {
 
 // heartbeat extends the lease of a running job every third of
 // LeaseTTL, so a job that outlives the TTL is not recovered as
-// an orphan and run twice. The returned func stops it.
+// an orphan and run twice. The returned func stops it; once it
+// returns, no extension is running or will run.
+//
+// It uses a timer rather than a goroutine per job: most jobs
+// finish long before their first extension is due.
 func (p *Pool) heartbeat(jobID string) func() {
-	done := make(chan struct{})
-	stopped := make(chan struct{})
-
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(p.leaseTTL / 3)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				p.storage.ExtendLease(context.Background(), jobID, p.leaseTTL)
-			}
+	interval := p.leaseTTL / 3
+	h := &leaseHeartbeat{}
+	h.mu.Lock()
+	h.timer = time.AfterFunc(interval, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.stopped {
+			return
 		}
-	}()
+		p.storage.ExtendLease(context.Background(), jobID, p.leaseTTL)
+		h.timer.Reset(interval)
+	})
+
+	h.mu.Unlock()
 
 	return func() {
-		close(done)
-		<-stopped
+		h.mu.Lock()
+		h.stopped = true
+		h.timer.Stop()
+		h.mu.Unlock()
 	}
+}
+
+type leaseHeartbeat struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
 }
 
 // maybeScale spawns a temporary worker when channel occupancy

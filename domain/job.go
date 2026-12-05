@@ -12,6 +12,23 @@ const (
 	StatusDeadLetter
 )
 
+// ParseJobStatus is the inverse of String; an unknown text is
+// pending.
+func ParseJobStatus(s string) JobStatus {
+	switch s {
+	case "processing":
+		return StatusProcessing
+	case "completed":
+		return StatusCompleted
+	case "failed":
+		return StatusFailed
+	case "dead_letter":
+		return StatusDeadLetter
+	default:
+		return StatusPending
+	}
+}
+
 func (s JobStatus) String() string {
 	switch s {
 	case StatusPending:
@@ -92,6 +109,23 @@ func (j *Job) IsRetryable() bool {
 	return j.Attempts < j.MaxAttempts
 }
 
+// Fail records a failed attempt at now and decides what follows,
+// the same way in every store: while attempts are left the job
+// is pending again at retryAt, after its backoff; otherwise it
+// is dead-lettered and retry is false.
+func (j *Job) Fail(now time.Time) (retryAt time.Time, retry bool) {
+	j.Attempts++
+	j.UpdatedAt = now
+	if !j.IsRetryable() {
+		j.Status = StatusDeadLetter
+		return time.Time{}, false
+	}
+
+	j.Status = StatusPending
+	j.RunAt = now.Add(j.Backoff.NextDelay(j.Attempts))
+	return j.RunAt, true
+}
+
 // IsScheduled reports whether the job
 // originated from a JobSchedule.
 func (j *Job) IsScheduled() bool {
@@ -109,9 +143,14 @@ func (b BackoffPolicy) NextDelay(attempt int) time.Duration {
 	case BackoffFixed:
 		return time.Duration(b.BaseMs) * time.Millisecond
 	case BackoffExponential:
-		delay := min(
-			b.BaseMs*(1<<(attempt-1)), b.MaxMs)
-		return time.Duration(delay) * time.Millisecond
+		// BaseMs doubles per attempt up to MaxMs; shifting
+		// further would overflow into a negative delay.
+		delay := b.BaseMs
+		for i := 1; i < attempt && delay < b.MaxMs; i++ {
+			delay *= 2
+		}
+
+		return time.Duration(min(delay, b.MaxMs)) * time.Millisecond
 	default:
 		return 0
 	}

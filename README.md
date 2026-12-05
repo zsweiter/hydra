@@ -638,8 +638,9 @@ nats pub schedule.notification.adherence \
   -H content-type:application/json '{"patient":"p-001"}'
 ```
 
-The full contract, every attribute and what happens to each message, is in
-[docs/CONTRACT.md](docs/CONTRACT.md). Package [`contract`](contract) implements
+For a plain overview, with diagrams, see
+[docs/SCHEDULER.md](docs/SCHEDULER.md). The full contract, every attribute
+and what happens to each message, is in [docs/CONTRACT.md](docs/CONTRACT.md). Package [`contract`](contract) implements
 it for Go, and [examples/clients](examples/clients) shows producers and
 consumers in Go, Rust and Node.js.
 
@@ -710,24 +711,56 @@ for a single instance.
 
 ### Configuration
 
-All environment variables are documented in `cmd/hydra-scheduler/main.go`.
-Durations are ISO 8601, like the contract's. The main ones:
+Like the transports of a NestJS microservice, the configuration has two
+layers. The settings below mean the same whatever the broker; each
+transport's own settings carry its name as prefix (`NATS_*`). The scheme of
+`BROKER_URL` picks the transport: only NATS (`nats://`, `tls://`, `ws://`,
+`wss://`) exists today.
 
-| Variable                                                                              | Purpose                                                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NATS_URL`, `NATS_CREDS`, `NATS_NKEY_SEED`, `NATS_USER`/`NATS_PASSWORD`, `NATS_TOKEN` | Connection and authentication                                                                                                                                                                                 |
-| `NATS_TLS_CA`, `NATS_TLS_CERT`, `NATS_TLS_KEY`                                        | TLS and mutual TLS                                                                                                                                                                                            |
-| `HYDRA_STREAMS`                                                                       | Streams holding the definitions, comma-separated (required)                                                                                                                                                   |
-| `HYDRA_SUBJECT_PREFIX`                                                                | Prefix of the definitions' subjects: one on `<prefix><subject>` schedules occurrences on `<subject>` (default `schedule.`)                                                                                    |
-| `HYDRA_SUBJECTS`                                                                      | Subject filters under the prefix, wildcards allowed; each stream is consumed through those in it (default `<prefix>>`)                                                                                        |
-| `HYDRA_STORE`                                                                         | `sqlite:hydra.db` (default of the sqlite build), `redis://host:6379/0`, `redis-cluster://host:7000?addr=host:7001` or `postgres://user:pass@host:5432/db`; redis URLs take `?prefix=`                         |
-| `HYDRA_HISTORY_TTL`                                                                   | Delete ended, cancelled and archived schedules older than this (default `P7D`, `0` keeps them)                                                                                                                |
-| `HYDRA_CONSUMER_WORKERS`, `HYDRA_CONSUMER_BATCH`                                      | Workers processing definitions at once, at most (in order per schedule; they start with the load and stop when idle), and definitions stored per write (default 16, 2 with SQLite, which has one writer; 256) |
-| `HYDRA_FIRE_BATCH`, `HYDRA_CLAIM_CONCURRENCY`                                         | Due schedules fired together, and concurrent claim round trips per batch (default 512, 4)                                                                                                                     |
-| `HYDRA_CATCHUP_BATCH`                                                                 | Occurrences a `catch_up` schedule replays per claim (default 100)                                                                                                                                             |
-| `HYDRA_WINDOW`, `HYDRA_WINDOW_LIMIT`                                                  | How far ahead, and how many, schedules are held in memory (default `PT1M`, 10000)                                                                                                                             |
-| `HYDRA_HTTP_ADDR`                                                                     | Internal port for `/healthz`, `/readyz` and `/metrics` (off by default; `:8080` in the image, used by its `HEALTHCHECK`)                                                                                      |
-| `HYDRA_LOG_FORMAT`, `HYDRA_LOG_LEVEL`                                                 | `json` (default) or `text`; `debug` to `error`                                                                                                                                                                |
+All environment variables are also documented in
+`cmd/hydra-scheduler/main.go`. Durations are ISO 8601, like the contract's.
+
+| Variable                             | Purpose                                                                                                                                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BROKER_URL`                         | `<transport>://<server>[,<server>...]`: the scheme picks the transport and is written once (`nats://n1:4222,n2:4222`); default `nats://127.0.0.1:4222`                                                        |
+| `SCHEDULE_SOURCES`                   | Where definitions are published, comma-separated: NATS streams (required)                                                                                                                                     |
+| `SCHEDULE_PREFIX`                    | Marks an event as a definition: one on `<prefix><subject>` schedules occurrences on `<subject>` (default `schedule.`)                                                                                         |
+| `SCHEDULE_GROUP`                     | Consumer group every instance shares, so each definition is processed once: the NATS durable consumer (default `hydra-scheduler`)                                                                             |
+| `SCHEDULE_START_FROM`                | `new` or `all`: where a new group starts (default `new`)                                                                                                                                                      |
+| `STORE`                              | `sqlite:hydra.db` (default of the sqlite build), `redis://host:6379/0`, `redis-cluster://host:7000?addr=host:7001` or `postgres://user:pass@host:5432/db`; redis URLs take `?prefix=`                         |
+| `SYNC_INTERVAL`                      | How often instances sharing a store renew their membership and resync (default `PT5S` with Redis and PostgreSQL, off with SQLite)                                                                             |
+| `HISTORY_TTL`                        | Delete ended, cancelled and archived schedules older than this (default `P7D`, `0` keeps them)                                                                                                                |
+| `CONSUMER_WORKERS`, `CONSUMER_BATCH` | Workers processing definitions at once, at most (in order per schedule; they start with the load and stop when idle), and definitions stored per write (default 16, 2 with SQLite, which has one writer; 256) |
+| `FIRE_BATCH`, `CLAIM_CONCURRENCY`    | Due schedules fired together, and concurrent claim round trips per batch (default 512; 4, or 1 with SQLite)                                                                                                   |
+| `CATCHUP_BATCH`                      | Occurrences a `catch_up` schedule replays per claim (default 100)                                                                                                                                             |
+| `WINDOW`, `WINDOW_LIMIT`             | How far ahead, and how many, schedules are held in memory (default `PT1M`, 10000)                                                                                                                             |
+| `SHUTDOWN_TIMEOUT`                   | How long definitions received and the batch being fired may still take once a shutdown starts (default `PT5S`; see [Graceful shutdown](#graceful-shutdown))                                                   |
+| `ADMIN_ADDR`                         | Internal admin port for `/livez`, `/readyz`, `/healthz` and `/metrics` (off by default; `:8080` in the image, used by its `HEALTHCHECK`)                                                                      |
+| `PPROF_ADDR`                         | Go profiler (`/debug/pprof/`) on its own listener, e.g. `127.0.0.1:6060`, in builds with `EXTRA_TAGS=pprof` (off by default; keep it off public interfaces)                                                   |
+| `LOG_FORMAT`, `LOG_LEVEL`            | `json` (default) or `text`; `debug` to `error`                                                                                                                                                                |
+
+NATS JetStream:
+
+| Variable                                       | Purpose                                                                                                                |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `NATS_SUBJECTS`                                | Subject filters under the prefix, wildcards allowed; each stream is consumed through those in it (default `<prefix>>`) |
+| `NATS_CREDS`, `NATS_NKEY_SEED`                 | Credentials file (JWT + NKey), or NKey seed file                                                                       |
+| `NATS_USER`/`NATS_PASSWORD`, `NATS_TOKEN`      | User and password, or token                                                                                            |
+| `NATS_TLS_CA`, `NATS_TLS_CERT`, `NATS_TLS_KEY` | TLS and mutual TLS                                                                                                     |
+
+Renamed settings still work and log a warning; the new name wins when both
+are set (a warning says the old one is ignored):
+
+| Since 0.2.5           | 0.2.4            | 0.2.3                  |
+| --------------------- | ---------------- | ---------------------- |
+| `BROKER_URL`          | `NATS_URL`       | `NATS_URL`             |
+| `SCHEDULE_SOURCES`    | `STREAMS`        | `HYDRA_STREAMS`        |
+| `SCHEDULE_PREFIX`     | `SUBJECT_PREFIX` | `HYDRA_SUBJECT_PREFIX` |
+| `SCHEDULE_GROUP`      | `CONSUMER`       | `HYDRA_CONSUMER`       |
+| `SCHEDULE_START_FROM` | `DELIVER`        | `HYDRA_DELIVER`        |
+| `NATS_SUBJECTS`       | `SUBJECTS`       | `HYDRA_SUBJECTS`       |
+| `ADMIN_ADDR`          | `ADMIN_ADDR`     | `HYDRA_HTTP_ADDR`      |
+| any other `X`         | `X`              | `HYDRA_X`              |
 
 ### Metrics
 
@@ -748,10 +781,10 @@ cardinality grows with the producers.
 | `hydra_store_errors_total{component}`                                   | Store operations that failed and are retried, while consuming definitions or while scheduling (alert)                                                                                                                             |
 | `hydra_occurrences_claimed_total`, `hydra_claims_lost_total`            | Occurrences fired by this instance; lost claims grow while instances rebalance                                                                                                                                                    |
 | `hydra_schedules_loaded`, `hydra_catchup_backlog`, `hydra_shards_owned` | Memory held, misfires still replaying, share of the cluster                                                                                                                                                                       |
-| `hydra_history_purged_total`                                            | That `HYDRA_HISTORY_TTL` runs                                                                                                                                                                                                     |
+| `hydra_history_purged_total`                                            | That `HISTORY_TTL` runs                                                                                                                                                                                                           |
 | `hydra_nats_connected`, `hydra_nats_reconnects_total`                   | Connection up, and how often it flaps                                                                                                                                                                                             |
 | `hydra_streams_down`, `hydra_consumer_restarts_total`                   | Streams not being consumed (alert), and consumers recreated after being lost                                                                                                                                                      |
-| `hydra_consumer_workers`                                                | Consumer workers running: idle at 0, at `HYDRA_CONSUMER_WORKERS` under sustained load                                                                                                                                             |
+| `hydra_consumer_workers`                                                | Consumer workers running: idle at 0, at `CONSUMER_WORKERS` under sustained load                                                                                                                                                   |
 | `hydra_build_info{version}`                                             | Which version runs where, during a rollout                                                                                                                                                                                        |
 
 ### Logs
@@ -775,18 +808,20 @@ code:
 
 | Store                    | Image                                             | Binary (amd64)                              |
 | ------------------------ | ------------------------------------------------- | ------------------------------------------- |
-| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.0-sqlite`   | 10.4 MB, CGO linked statically against musl |
-| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.0-redis`    | 9.5 MB, pure Go                             |
-| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.0-postgres` | 12.4 MB, pure Go                            |
+| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-sqlite`   | 11.6 MB, CGO linked statically against musl |
+| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-redis`    | 10.7 MB, pure Go                            |
+| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-postgres` | 13.5 MB, pure Go                            |
 
-Images are multi-arch (`linux/amd64`, `linux/arm64`) and built `FROM scratch`.
-They run as an unprivileged user with `/data` as working directory, so the
-SQLite image keeps its database in `/data/hydra.db` (mount a volume there).
+Images are multi-arch (`linux/amd64`, `linux/arm64`) and built `FROM scratch`:
+the static binary, CA certificates and nothing else. Their health check is the
+binary itself (`hydra-scheduler probe -healthy`). They run as an unprivileged user
+with `/data` as working directory, so the SQLite image keeps its database in
+`/data/hydra.db` (mount a volume there).
 The `:sqlite`, `:redis` and `:postgres` tags follow the latest release.
 
 ```bash
-docker run -e NATS_URL=nats://nats:4222 -e HYDRA_STREAMS=SCHEDULES \
-  -e HYDRA_STORE=redis://valkey:6379/0 ghcr.io/zsweiter/hydra-scheduler:redis
+docker run -e BROKER_URL=nats://nats:4222 -e SCHEDULE_SOURCES=SCHEDULES \
+  -e STORE=redis://valkey:6379/0 ghcr.io/zsweiter/hydra-scheduler:redis
 ```
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`:
@@ -800,6 +835,37 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`:
 The first push creates the package as private. Make it public once in its
 settings on GitHub.
 
+### Running with systemd
+
+The release binaries are static and need nothing installed. `deploy/systemd/`
+has a unit and its environment file:
+
+```bash
+install -m 0755 hydra-scheduler-sqlite /usr/local/bin/hydra-scheduler
+install -m 0644 deploy/systemd/hydra-scheduler.service /etc/systemd/system/
+install -m 0640 deploy/systemd/hydra-scheduler.env /etc/hydra-scheduler.env   # then edit it
+systemctl daemon-reload && systemctl enable --now hydra-scheduler
+journalctl -u hydra-scheduler -f
+```
+
+The unit:
+
+- is `Type=notify`: hydra-scheduler reports ready once the store is open,
+  NATS connected and the schedules loaded, so units ordered after it start
+  then. A failed start shows in `systemctl status`.
+- keeps the SQLite database in its state directory,
+  `/var/lib/hydra-scheduler/hydra.db`. The binary reads `STATE_DIRECTORY`.
+- sets `MemoryMax=512M`. hydra-scheduler reads the limit of its own cgroup
+  and sets the Go runtime's soft limit to 90% of it.
+- runs as a dynamic user with a read-only system, no devices, no
+  capabilities and a syscall filter. It only needs the network and its
+  state directory.
+- puts the probes and `/metrics` on `127.0.0.1:8080` and logs in
+  text format (journald adds the time).
+
+For several instances on one host, copy the unit as `hydra-scheduler@.service`
+with `EnvironmentFile=/etc/hydra-scheduler-%i.env`.
+
 ### Building
 
 Both architectures are cross-compiled with Docker, so arm64 (aarch64) builds
@@ -809,12 +875,14 @@ at native speed on amd64 and no local cross toolchain is needed:
 make scheduler                 # bin/hydra-scheduler-{sqlite,redis,postgres} for this machine
 make scheduler-redis           # just one (sqlite needs a C compiler)
 make scheduler-binaries        # bin/linux_{amd64,arm64}/hydra-scheduler-<store>
-make scheduler-images          # hydra-scheduler:0.2.0-<store> and :<store>, multi-arch
+make scheduler-images          # hydra-scheduler:0.2.5-<store> and :<store>, multi-arch
 make scheduler-images PUSH=1 IMAGE=registry.example.com/hydra-scheduler
 make scheduler-images STORES=redis PLATFORMS=linux/arm64
 ```
 
-`VERSION`, `IMAGE`, `STORES` and `PLATFORMS` can be overridden. The store is
+`VERSION`, `IMAGE`, `STORES`, `PLATFORMS` and `EXTRA_TAGS` can be overridden.
+`EXTRA_TAGS=pprof` builds the profiler in (`PPROF_ADDR`); release builds
+leave it out, which saves about 600 KB. The store is
 picked with a build tag (`go build -tags redis ./cmd/hydra-scheduler`); a build
 without one includes all three. `hydra-scheduler version` prints the version
 built in. Loading a multi-arch image locally needs Docker's containerd image
@@ -841,13 +909,68 @@ nats pub notification.billing -H ce-specversion:1.0 -H ce-id:ops-12 -H ce-source
 ```
 
 Ended, cancelled and archived schedules are kept as history until
-`HYDRA_HISTORY_TTL`. They are indexed apart, so they do not slow down
+`HISTORY_TTL`. They are indexed apart, so they do not slow down
 scheduling.
 
-In a container with a memory limit, hydra-scheduler sets the Go runtime's soft
-limit to 90% of it (unless `GOMEMLIMIT` is set): the GC then runs less often
-while memory is plentiful, and harder only near the limit. Go already sizes
-`GOMAXPROCS` to the container's CPUs.
+With a memory limit on its cgroup (a container's, or `MemoryMax=` on a systemd
+unit or its slice), hydra-scheduler sets the Go runtime's soft limit to 90% of
+it, unless `GOMEMLIMIT` is set. The GC then runs less often while memory is
+plentiful, and harder only near the limit. Go already sizes `GOMAXPROCS` to the
+CPU limit.
+
+`hydra-scheduler probe` checks a running scheduler on `ADMIN_ADDR` (or the
+`host:port` given after the check). Each exits 0 when it passes, or 1 with the reason. Use them
+in scripts, container health checks or Kubernetes exec probes:
+
+| Command                          | Endpoint   | Passes when                                                      |
+| -------------------------------- | ---------- | ---------------------------------------------------------------- |
+| `hydra-scheduler probe -live`    | `/livez`   | the process answers (Kubernetes liveness)                        |
+| `hydra-scheduler probe -ready`   | `/readyz`  | NATS is connected, every stream consumed and the store reachable |
+| `hydra-scheduler probe -healthy` | `/healthz` | it is ready and no schedule's delivery has stalled               |
+
+Use `probe -live` for liveness: `-ready` and `-healthy` fail while NATS or the store
+is down, and restarting does not fix that.
+
+### Running several schedulers
+
+hydra-scheduler scales out: start more replicas with the same `STORE` (Redis,
+Valkey, Dragonfly or PostgreSQL; SQLite is for a single instance) and the
+same `SCHEDULE_GROUP`.
+
+- **Definitions** are split by the broker: the replicas share one consumer
+  group (for NATS, one durable consumer), so each definition is stored by
+  one of them.
+- **Occurrences** are split by hydra: every schedule belongs to one of 256
+  shards, and the live replicas, which renew a heartbeat in the store every
+  `SYNC_INTERVAL`, divide the shards by rendezvous hashing. Each loads and
+  fires only its own, so replicas spread both the load and the memory.
+- **Joining or leaving** moves only the shards of that replica (about 1/n).
+  One that stops cleanly hands them over at once; one that crashes, once its
+  heartbeat expires (three intervals, 15 s by default).
+- **No duplicates while shards move**: two replicas may own a shard for a
+  moment, but each occurrence is claimed with an atomic compare-and-swap in
+  the store, so only one publishes it.
+
+### Graceful shutdown
+
+On `SIGTERM` (or `SIGINT`), hydra-scheduler:
+
+1. tells systemd it is stopping and takes no new definition, nor fires a new
+   batch;
+2. finishes, within `SHUTDOWN_TIMEOUT` (5 s by default), the definitions it
+   already received (stored and acknowledged) and the batch it is firing
+   (published and claimed);
+3. leaves the cluster, so the other replicas take its shards on their next
+   sync instead of after the heartbeat expires;
+4. flushes the broker's acknowledgements, disconnects and closes the store.
+
+Work still unfinished past `SHUTDOWN_TIMEOUT` is not lost: definitions are
+redelivered by the broker, and occurrences fired again by whoever owns their
+shard. They may then go out twice, as after a crash: delivery is at least
+once. Leave the platform room for the whole sequence, about
+`SHUTDOWN_TIMEOUT` plus 4 s: Docker waits 10 s by default
+(`stop_grace_period`), Kubernetes 30 s (`terminationGracePeriodSeconds`) and
+the systemd unit sets `TimeoutStopSec=30s`.
 
 ## Architecture
 

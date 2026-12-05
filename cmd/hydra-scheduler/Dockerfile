@@ -25,6 +25,9 @@ WORKDIR /src
 COPY . .
 
 ARG VERSION=dev
+# Extra build tags, e.g. pprof for the profiler (left out of
+# release images).
+ARG EXTRA_TAGS=""
 
 # timetzdata embeds the zone database (scratch has none and
 # recurrence_timezone needs it); netgo and osusergo keep DNS and
@@ -33,7 +36,7 @@ ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -e; \
-    tags="timetzdata netgo osusergo $STORE"; \
+    tags="timetzdata netgo osusergo $STORE $EXTRA_TAGS"; \
     ldflags="-s -w -X main.version=${VERSION}"; \
     case "$STORE" in \
       sqlite) export CGO_ENABLED=1; tags="$tags sqlite_omit_load_extension"; \
@@ -47,7 +50,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     ln /out/hydra-scheduler-$STORE /out/hydra-scheduler
 
 # Working directory for the SQLite store (the default
-# HYDRA_STORE sqlite:hydra.db lands in /data), owned by the
+# STORE sqlite:hydra.db lands in /data), owned by the
 # unprivileged runtime user.
 RUN mkdir -p /out/data && chown 65532:65532 /out/data
 
@@ -73,18 +76,18 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/hydra-scheduler /hydra-scheduler
 COPY --from=build --chown=65532:65532 /out/data /data
 
-# for the health check.
-COPY --from=ghcr.io/tarampampam/microcheck:1.4.0 /bin/httpcheck /bin/httpcheck
-
-# The ops port is on in the image so the health check has
-# something to probe. /healthz only says the process is alive;
-# /readyz (store, NATS, streams) is for orchestrator readiness.
-# Changing HYDRA_HTTP_ADDR means overriding the health check too.
-ENV HYDRA_HTTP_ADDR=:8080
+# The admin port is on in the image so the health check has
+# something to probe: /livez (process alive), /readyz (NATS,
+# streams, store) and /healthz (ready, and occurrences going
+# out). The health check follows ADMIN_ADDR.
+ENV ADMIN_ADDR=:8080
 
 EXPOSE 8080
+# The binary probes itself: no extra tool in the image. Healthy
+# means working, so `depends_on: condition: service_healthy`
+# waits until the scheduler consumes and delivers.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
-    CMD ["httpcheck", "http://localhost:8080/healthz"]
+    CMD ["/hydra-scheduler", "probe", "-healthy"]
 
 WORKDIR /data
 

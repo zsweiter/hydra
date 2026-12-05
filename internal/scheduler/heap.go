@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
+	"github.com/zsweiter/hydra/internal/rule"
 	"github.com/zsweiter/hydra/storage"
 )
 
@@ -161,7 +162,7 @@ func HeapEntryFromSchedule(sch *domain.JobSchedule, compiled domain.CompiledSche
 		next = *sch.NextRunAt
 	} else {
 		var ok bool
-		next, ok = FirstRun(sch.Rule, compiled, time.Now().UTC())
+		next, ok = rule.FirstRun(sch.Rule, compiled, time.Now().UTC())
 		if !ok {
 			return nil
 		}

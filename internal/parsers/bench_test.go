@@ -156,3 +156,104 @@ func BenchmarkScheduleParserRRuleNext(b *testing.B) {
 		sched.Next(base)
 	}
 }
+
+func BenchmarkCronEveryParse(b *testing.B) {
+	parser := NewCronParser(Minute | Hour | Dom | Month | Dow | Descriptor)
+	for b.Loop() {
+		_, err := parser.Parse("@every 5m")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkCronTimezoneParse(b *testing.B) {
+	parser := NewCronParser(Minute | Hour | Dom | Month | Dow)
+	for b.Loop() {
+		_, err := parser.Parse("CRON_TZ=America/New_York 0 0 * * *")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkCronRangeParse(b *testing.B) {
+	parser := NewCronParser(Minute | Hour | Dom | Month | Dow)
+	for b.Loop() {
+		_, err := parser.Parse("0-30 9-17 * * 1-5")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkCronNamedMonthsParse(b *testing.B) {
+	parser := NewCronParser(Minute | Hour | Dom | Month | Dow)
+	for b.Loop() {
+		_, err := parser.Parse("0 0 1 jan,jun *")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkRRuleMonthlyParse(b *testing.B) {
+	parser := NewRRuleParser()
+	for b.Loop() {
+		_, err := parser.Parse("FREQ=MONTHLY;BYMONTHDAY=15")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkRRuleYearlyParse(b *testing.B) {
+	parser := NewRRuleParser()
+	for b.Loop() {
+		_, err := parser.Parse("FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=15")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+func BenchmarkRRuleCountParse(b *testing.B) {
+	parser := NewRRuleParser()
+	for b.Loop() {
+		_, err := parser.Parse("FREQ=DAILY;INTERVAL=3;COUNT=10")
+		if err != nil {
+			b.Fatalf("Failed to parse: %v", err)
+		}
+	}
+}
+
+// BenchmarkRRuleNextOldStart is the cost of Next for rules
+// whose DTSTART lies far in the past: without re-anchoring,
+// rrule-go walks every occurrence since DTSTART on each call.
+func BenchmarkRRuleNextOldStart(b *testing.B) {
+	for _, tc := range []struct {
+		name, rule string
+		age        time.Duration
+	}{
+		{"daily-1y", "FREQ=DAILY", 365 * 24 * time.Hour},
+		{"hourly-1y", "FREQ=HOURLY", 365 * 24 * time.Hour},
+		{"minutely-30d", "FREQ=MINUTELY", 30 * 24 * time.Hour},
+		{"secondly-1d", "FREQ=SECONDLY", 24 * time.Hour},
+		{"minutely-count-30d", "FREQ=MINUTELY;COUNT=90000", 30 * 24 * time.Hour},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			p, err := NewRRuleParser().Parse(tc.rule)
+			if err != nil {
+				b.Fatal(err)
+			}
+			now := time.Now()
+			s := p.(RRuleSchedule).WithDTStart(now.Add(-tc.age))
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				s.Next(now.Add(time.Duration(i) * time.Second))
+			}
+		})
+	}
+}

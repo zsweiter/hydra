@@ -1,12 +1,12 @@
 # Publishes hydra-scheduler when a version tag is pushed:
 #
-#   git tag v0.2.0 && git push origin v0.2.0
+#   git tag v0.2.5 && git push origin v0.2.5
 #
 # - Images (linux/amd64 + linux/arm64), one per store, on the
 #   GitHub Container Registry:
-#     ghcr.io/<owner>/hydra-scheduler:0.2.0-sqlite   :sqlite
-#     ghcr.io/<owner>/hydra-scheduler:0.2.0-redis    :redis     (Valkey, Dragonfly)
-#     ghcr.io/<owner>/hydra-scheduler:0.2.0-postgres :postgres
+#     ghcr.io/<owner>/hydra-scheduler:0.2.5-sqlite   :sqlite
+#     ghcr.io/<owner>/hydra-scheduler:0.2.5-redis    :redis     (Valkey, Dragonfly)
+#     ghcr.io/<owner>/hydra-scheduler:0.2.5-postgres :postgres
 # - Static binaries for every store and architecture, attached to
 #   the GitHub release of the tag, with SHA-256 checksums.
 #

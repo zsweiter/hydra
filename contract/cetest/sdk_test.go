@@ -14,8 +14,8 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/zsweiter/hydra/bridge"
 	"github.com/zsweiter/hydra/contract"
-	"github.com/zsweiter/hydra/internal/storage/memory"
 	"github.com/zsweiter/hydra/scheduling"
+	"github.com/zsweiter/hydra/storage/memory"
 )
 
 type publisher struct {

@@ -19,6 +19,7 @@ package bridge
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,5 +216,5 @@ func ScheduleKey(subject, id string) string {
 
 // revisionID is the ID an archived revision is kept under.
 func revisionID(key string, revision int) string {
-	return key + "#" + itoa(revision)
+	return key + "#" + strconv.Itoa(revision)
 }

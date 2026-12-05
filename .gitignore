@@ -60,3 +60,10 @@ test-results/
 # Used for testing
 tmp/
 archive/
+
+# benchmark runs (make bench-compare)
+bench/current.txt
+
+bridge.test
+
+cmd/hydra-scheduler/hydra-scheduler

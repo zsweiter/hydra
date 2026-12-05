@@ -2,179 +2,22 @@ package hydra
 
 import (
 	"context"
-	"errors"
+
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
+	"github.com/zsweiter/hydra/internal/cluster"
 	"github.com/zsweiter/hydra/internal/dispatcher"
+
 	"github.com/zsweiter/hydra/internal/scheduler"
-	"github.com/zsweiter/hydra/internal/storage/memory"
 	"github.com/zsweiter/hydra/internal/worker"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
+	"github.com/zsweiter/hydra/storage/memory"
 )
-
-// ──────────────────────────────────────────────
-//  Public types
-// ──────────────────────────────────────────────
-
-type (
-	Job            = domain.Job
-	JobSchedule    = domain.JobSchedule
-	QueueName      = domain.QueueName
-	ScheduleRule   = domain.ScheduleRule
-	ScheduleType   = domain.ScheduleType
-	BackoffPolicy  = domain.BackoffPolicy
-	BackoffType    = domain.BackoffType
-	JobStatus      = domain.JobStatus
-	ScheduleStatus = domain.ScheduleStatus
-	MisfirePolicy  = domain.MisfirePolicy
-)
-
-// ──────────────────────────────────────────────
-//  Job status
-// ──────────────────────────────────────────────
-
-const (
-	StatusPending    = domain.StatusPending
-	StatusProcessing = domain.StatusProcessing
-	StatusCompleted  = domain.StatusCompleted
-	StatusFailed     = domain.StatusFailed
-	StatusDeadLetter = domain.StatusDeadLetter
-)
-
-// ──────────────────────────────────────────────
-//  Schedule status
-// ──────────────────────────────────────────────
-
-const (
-	ScheduleActive   = domain.ScheduleActive
-	SchedulePaused   = domain.SchedulePaused
-	ScheduleFinished = domain.ScheduleFinished
-
-	// ScheduleCancelled marks a removed schedule kept as history
-	// (and as a tombstone for versioned upserts).
-	ScheduleCancelled = domain.ScheduleCancelled
-
-	// ScheduleArchived marks a past revision of a schedule,
-	// kept as history under its own ID after a replacement.
-	ScheduleArchived = domain.ScheduleArchived
-)
-
-// ErrStaleVersion is returned by UpsertSchedule when the stored
-// schedule has a Version greater than or equal to the given
-// one; the upsert had no effect.
-var ErrStaleVersion = storage.ErrStaleVersion
-
-type (
-	// ScheduleQuery selects schedules for ListSchedules.
-	ScheduleQuery = storage.ScheduleQuery
-
-	// JobQuery selects the jobs of a schedule for ListJobs.
-	JobQuery = storage.JobQuery
-
-	// DeadLetter is a job that exhausted its retries.
-	DeadLetter = storage.DeadLetter
-)
-
-// ──────────────────────────────────────────────
-//  Misfire policy
-// ──────────────────────────────────────────────
-
-const (
-	MisfireSkip    = domain.MisfireSkip
-	MisfireRunOnce = domain.MisfireRunOnce
-	MisfireCatchUp = domain.MisfireCatchUp
-)
-
-// ──────────────────────────────────────────────
-//  Backoff
-// ──────────────────────────────────────────────
-
-const (
-	BackoffFixed       = domain.BackoffFixed
-	BackoffExponential = domain.BackoffExponential
-)
-
-// ──────────────────────────────────────────────
-//  Schedule type
-// ──────────────────────────────────────────────
-
-const (
-	ScheduleTypeCron     = domain.ScheduleCron
-	ScheduleTypeRRule    = domain.ScheduleRRule
-	ScheduleTypeInterval = domain.ScheduleInterval
-	ScheduleTypeOnce     = domain.ScheduleOnce
-)
-
-// MetadataScheduledFor is the job metadata key holding the
-// time a schedule-generated job was due.
-const MetadataScheduledFor = domain.MetadataScheduledFor
-
-// ──────────────────────────────────────────────
-//  Constructors
-// ──────────────────────────────────────────────
-
-// NewJob creates a new Job with the given identity, name,
-// payload and metadata. If id is empty, an ULID is generated
-// automatically when the job is submitted.
-func NewJob(id, name string, data []byte, metadata map[string]string) Job {
-	return domain.NewJob(id, name, data, metadata)
-}
-
-// NewJobSchedule creates a new recurring job schedule.
-// If id is empty, the ID is generated automatically on Upsert.
-func NewJobSchedule(id, name string, data []byte, rule ScheduleRule) JobSchedule {
-	return domain.NewJobSchedule(id, name, data, rule)
-}
-
-// CronRule creates a cron-based recurrence rule.
-func CronRule(expr string) ScheduleRule {
-	return domain.NewCronScheduleRule(expr)
-}
-
-// RRuleRule creates an RFC 5545 RRULE recurrence rule.
-func RRuleRule(expr string) ScheduleRule {
-	return domain.NewRRuleScheduleRule(expr)
-}
-
-// OnceRule creates a rule that fires a single time at at.
-func OnceRule(at time.Time) ScheduleRule {
-	return domain.NewOnceScheduleRule(at)
-}
-
-// IntervalRule creates a fixed-interval recurrence rule.
-func IntervalRule(d time.Duration) ScheduleRule {
-	return domain.NewIntervalScheduleRule(d)
-}
-
-// ValidateRule checks that a rule is well formed and that its
-// expression parses, so it can be rejected before it is stored.
-func ValidateRule(rule ScheduleRule) error {
-	_, err := scheduler.Compile(rule)
-	return err
-}
-
-// DefaultBackoff returns the default exponential backoff policy
-// (100ms base, 10s max).
-func DefaultBackoff() BackoffPolicy {
-	return domain.DefaultBackoff()
-}
-
-// Worker is a function that processes a job.
-type Worker = func(ctx context.Context, job *Job) error
-
-// DirectWorker delivers the jobs of due schedule occurrences
-// before they are stored (see Consumer.HandleDirect). It
-// returns one error per job, or nil when all were delivered.
-type DirectWorker = func(ctx context.Context, jobs []*Job) []error
-
-type Processor interface {
-	Handle(ctx context.Context, job *Job) error
-}
 
 // Config holds all configuration for a hydra instance.
 type Config struct {
@@ -422,264 +265,6 @@ func New(cfg Config) *queue {
 	return q
 }
 
-func (q *queue) Submit(ctx context.Context, queueName QueueName, job Job) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	job.Queue = queueName
-	if job.RunAt.IsZero() {
-		job.RunAt = time.Now().UTC()
-	}
-	if job.ID == "" {
-		id, err := domain.New()
-		if err != nil {
-			return fmt.Errorf("generate id: %w", err)
-		}
-		job.ID = id.String()
-	}
-	if job.MaxAttempts == 0 {
-		job.MaxAttempts = q.cfg.MaxRetries
-	}
-	if job.Backoff.Type == 0 && job.Backoff.BaseMs == 0 {
-		job.Backoff = DefaultBackoff()
-	}
-
-	if err := q.storage.SaveJob(ctx, &job); err != nil {
-		return fmt.Errorf("persist job: %w", err)
-	}
-
-	q.dispatcher.Signal()
-	return nil
-}
-
-func (q *queue) UpsertSchedule(ctx context.Context, queueName QueueName, schedule JobSchedule) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	schedule.Queue = queueName
-	if schedule.ID == "" {
-		id, err := domain.New()
-		if err != nil {
-			return fmt.Errorf("generate id: %w", err)
-		}
-		schedule.ID = id.String()
-	}
-
-	// A cancelled schedule is a tombstone: it has no rule to
-	// run, only a Version that older upserts cannot beat. An
-	// archived one is history.
-	if schedule.Status != ScheduleCancelled && schedule.Status != ScheduleArchived {
-		if err := q.prepareSchedule(ctx, &schedule); err != nil {
-			return err
-		}
-	}
-
-	if err := q.storage.SaveSchedule(ctx, &schedule); err != nil {
-		if errors.Is(err, storage.ErrStaleVersion) {
-			return err
-		}
-		return fmt.Errorf("persist schedule: %w", err)
-	}
-
-	event := scheduler.EventScheduleAdded
-	switch schedule.Status {
-	case SchedulePaused:
-		event = scheduler.EventSchedulePaused
-	case ScheduleFinished, ScheduleCancelled, ScheduleArchived:
-		event = scheduler.EventScheduleRemoved
-	}
-	q.scheduler.Notify(scheduler.Event{Type: event, ScheduleID: schedule.ID})
-
-	return nil
-}
-
-// prepareSchedule validates the rule and sets the schedule's
-// progress before it is saved (see scheduler.Prepare).
-func (q *queue) prepareSchedule(ctx context.Context, schedule *JobSchedule) error {
-	prev, err := q.storage.LoadSchedule(ctx, schedule.ID)
-	if err != nil {
-		prev = nil
-	}
-	return scheduler.Prepare(schedule, prev, time.Now())
-}
-
-// RemoveSchedule cancels a schedule. The record is kept with
-// status ScheduleCancelled as history; jobs already generated
-// are unaffected.
-func (q *queue) RemoveSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	if err := q.storage.UpdateScheduleStatus(ctx, scheduleID, ScheduleCancelled); err != nil {
-		return fmt.Errorf("cancel schedule: %w", err)
-	}
-
-	q.scheduler.Notify(scheduler.Event{
-		Type:       scheduler.EventScheduleRemoved,
-		ScheduleID: scheduleID,
-	})
-
-	return nil
-}
-
-func (q *queue) DeleteSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
-	if err := q.storage.DeleteSchedule(ctx, scheduleID); err != nil {
-		return fmt.Errorf("delete schedule: %w", err)
-	}
-
-	q.scheduler.Notify(scheduler.Event{
-		Type:       scheduler.EventScheduleRemoved,
-		ScheduleID: scheduleID,
-	})
-	return nil
-}
-
-func (q *queue) RemoveJob(ctx context.Context, queueName QueueName, jobID string) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	return q.storage.RemoveJob(ctx, jobID)
-}
-
-func (q *queue) PauseSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	if err := q.storage.UpdateScheduleStatus(ctx, scheduleID, SchedulePaused); err != nil {
-		return fmt.Errorf("pause schedule: %w", err)
-	}
-
-	q.scheduler.Notify(scheduler.Event{
-		Type:       scheduler.EventSchedulePaused,
-		ScheduleID: scheduleID,
-	})
-	q.scheduler.Signal()
-
-	return nil
-}
-
-// ResumeSchedule reactivates a paused schedule from its next
-// occurrence after now: occurrences due while it was paused
-// are skipped, whatever its misfire policy.
-func (q *queue) ResumeSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
-	if !q.isRunning.Load() {
-		return fmt.Errorf("queue is not running")
-	}
-
-	sch, err := q.storage.LoadSchedule(ctx, scheduleID)
-	if err != nil {
-		return fmt.Errorf("resume schedule: %w", err)
-	}
-	if sch.Status != SchedulePaused {
-		return nil
-	}
-	if err := ResumeFrom(sch, time.Now()); err != nil {
-		return fmt.Errorf("resume schedule: %w", err)
-	}
-	if err := q.storage.SaveSchedule(ctx, sch); err != nil {
-		return fmt.Errorf("resume schedule: %w", err)
-	}
-
-	q.scheduler.Notify(scheduler.Event{
-		Type:       scheduler.EventScheduleResumed,
-		ScheduleID: scheduleID,
-	})
-	q.scheduler.Signal()
-
-	return nil
-}
-
-// ResumeFrom makes sch active again from its first occurrence
-// after now, or finished when it has none left.
-func ResumeFrom(sch *JobSchedule, now time.Time) error {
-	compiled, err := scheduler.Compile(sch.Rule)
-	if err != nil {
-		return err
-	}
-	sch.Status = ScheduleActive
-	sch.NextRunAt = nil
-	if next, ok := compiled.Next(now.UTC()); ok {
-		sch.NextRunAt = &next
-	} else {
-		sch.Status = ScheduleFinished
-	}
-	return nil
-}
-
-func (q *queue) Handle(queueName QueueName, worker Worker) {
-	q.registry.Register(queueName, worker)
-}
-
-func (q *queue) Process(queueName QueueName, processor Processor) {
-	q.registry.Register(queueName, processor.Handle)
-}
-
-func (q *queue) HandleDirect(queueName QueueName, worker DirectWorker) {
-	q.direct.Store(queueName, worker)
-}
-
-// Pause stops jobs of a queue from being claimed, on every
-// instance sharing the storage.
-func (q *queue) Pause(ctx context.Context, queueName QueueName) error {
-	if err := q.storage.SetQueuePaused(ctx, queueName, true); err != nil {
-		return fmt.Errorf("pause queue: %w", err)
-	}
-	return q.refreshPausedQueues(ctx)
-}
-
-func (q *queue) Resume(ctx context.Context, queueName QueueName) error {
-	if err := q.storage.SetQueuePaused(ctx, queueName, false); err != nil {
-		return fmt.Errorf("resume queue: %w", err)
-	}
-	if err := q.refreshPausedQueues(ctx); err != nil {
-		return err
-	}
-	q.dispatcher.Signal()
-	return nil
-}
-
-func (q *queue) refreshPausedQueues(ctx context.Context) error {
-	paused, err := q.storage.PausedQueues(ctx)
-	if err != nil {
-		return fmt.Errorf("load paused queues: %w", err)
-	}
-	q.dispatcher.SetPausedQueues(paused)
-	return nil
-}
-
-// ──────────────────────────────────────────────
-//  Inspection
-// ──────────────────────────────────────────────
-
-func (q *queue) GetSchedule(ctx context.Context, scheduleID string) (*JobSchedule, error) {
-	return q.storage.LoadSchedule(ctx, scheduleID)
-}
-
-func (q *queue) ListSchedules(ctx context.Context, query ScheduleQuery) ([]*JobSchedule, error) {
-	return q.storage.ListSchedules(ctx, query)
-}
-
-func (q *queue) ListJobs(ctx context.Context, query JobQuery) ([]*Job, error) {
-	return q.storage.ListJobs(ctx, query)
-}
-
-func (q *queue) ListDLQ(ctx context.Context, queueName QueueName) ([]DeadLetter, error) {
-	return q.storage.ListDLQ(ctx, queueName)
-}
-
-func (q *queue) RequeueDLQ(ctx context.Context, jobID string) error {
-	if err := q.storage.RequeueDLQ(ctx, jobID); err != nil {
-		return err
-	}
-	q.dispatcher.Signal()
-	return nil
-}
-
 func (q *queue) Start(ctx context.Context) error {
 	if q.isRunning.Load() {
 		return fmt.Errorf("queue is already running")
@@ -744,11 +329,15 @@ func (q *queue) Start(ctx context.Context) error {
 	}
 
 	if q.cfg.HistoryTTL > 0 {
-		q.wg.Add(1)
-		go func() {
-			defer q.wg.Done()
-			q.purgeLoop(ctx)
-		}()
+		cluster.Every(ctx, &q.wg, cluster.PurgeInterval(q.cfg.HistoryTTL), func() {
+			n, err := cluster.Purge(ctx, q.storage, q.cfg.HistoryTTL)
+			if n > 0 {
+				q.cfg.Logger.Info("history purged", logger.Fields{"component": "purge", "deleted": n})
+			}
+			if err != nil {
+				q.cfg.Logger.Error(err, logger.Fields{"component": "purge"})
+			}
+		})
 	}
 
 	q.isRunning.Store(true)
@@ -789,49 +378,23 @@ func (q *queue) syncLoop(ctx context.Context) {
 	}
 }
 
-// purgeBatch is how many records a purge deletes per round
-// trip, so it never holds the storage for long.
-const purgeBatch = 1000
-
-// purgeLoop deletes history older than HistoryTTL, in small
-// batches. Every instance runs it; deletions are idempotent.
-func (q *queue) purgeLoop(ctx context.Context) {
-	every := min(max(q.cfg.HistoryTTL/10, time.Second), 10*time.Minute)
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-
-		before := time.Now().Add(-q.cfg.HistoryTTL)
-		for ctx.Err() == nil {
-			n, err := q.storage.PurgeHistory(ctx, before, purgeBatch)
-			if err != nil {
-				q.cfg.Logger.Error(fmt.Errorf("purge history: %w", err), logger.Fields{"component": "purge"})
-				break
-			}
-			if n < purgeBatch {
-				break
-			}
-		}
-	}
+func (q *queue) membership() cluster.Membership {
+	return cluster.Membership{Store: q.storage, Scheduler: q.scheduler, InstanceID: q.instanceID, Interval: q.cfg.SyncInterval}
 }
 
 // joinCluster renews this instance's membership and takes its
-// share of the schedule shards. While membership changes, two
-// instances may briefly own a shard; the atomic claim keeps
-// each occurrence unique, and a shard owned by nobody is taken
-// on the next sync.
+// share of the schedule shards (see cluster.Membership.Join).
 func (q *queue) joinCluster(ctx context.Context) error {
-	members, err := q.storage.Heartbeat(ctx, q.instanceID, 3*q.cfg.SyncInterval)
+	j, err := q.membership().Join(ctx)
 	if err != nil {
-		return fmt.Errorf("cluster heartbeat: %w", err)
+		return err
 	}
-	q.scheduler.SetShards(domain.OwnedShards(q.instanceID, members))
+
+	if j.Changed {
+		q.cfg.Logger.Info("shards rebalanced", logger.Fields{
+			"component": "cluster", "instance": q.instanceID, "members": j.Members, "shards": j.Shards,
+		})
+	}
 	return nil
 }
 
@@ -846,15 +409,25 @@ func (q *queue) Stop(ctx context.Context) error {
 		return fmt.Errorf("stop pool: %w", err)
 	}
 
+	// The scheduler finishes the batch it is firing, within its
+	// drain timeout; ctx bounds the wait.
 	q.stopFunc()
-
-	q.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		q.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return fmt.Errorf("stop: %w", ctx.Err())
+	}
 
 	if q.cfg.SyncInterval > 0 {
 		// Leave at once so the others take over its shards on
 		// their next sync, instead of after the heartbeat TTL.
-		if _, err := q.storage.Heartbeat(ctx, q.instanceID, 0); err != nil {
-			q.cfg.Logger.Error(fmt.Errorf("leave cluster: %w", err))
+		if err := q.membership().Leave(ctx); err != nil {
+			q.cfg.Logger.Error(err)
 		}
 	}
 

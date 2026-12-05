@@ -286,16 +286,22 @@ sequenceDiagram
 
     Queue->>Storage: Persist Schedule
 
-    Queue->>Scheduler: Signal()
+    Queue->>Scheduler: Notify(schedule as saved)
 
-    Scheduler->>Storage: Load Schedule
+    Scheduler->>Scheduler: Compile Rule (cached)
 
-    Scheduler->>Scheduler: Compile Rule
-
-    Scheduler->>Scheduler: Insert Heap Entry
+    Scheduler->>Scheduler: Insert Heap Entry, if due within the window
 
     Scheduler->>Scheduler: Sleep
 ```
+
+The event carries the schedule as saved (its timing, not its
+payload), so taking it in costs no storage round trip; a burst
+of saves is applied at once, keeping only the last change of
+each schedule, and those due after the window are not even
+compiled. Events without the schedule are loaded in batches.
+The occurrence is checked against storage when it fires, so an
+event overtaken by another change is corrected then.
 
 ---
 
@@ -517,7 +523,26 @@ type HeapEntry struct {
 }
 ```
 
-The heap is not a cache.
+The heap is not a cache of schedules: it holds only what
+orders them. Two small caches sit next to it:
+
+- **Compiled rules** (cron and RRULE), shared by the queue API,
+  the broker bridge and the scheduler, so a definition is
+  compiled once rather than when it is validated, prepared and
+  taken in. An RRULE re-anchors itself at a recent period, so
+  its next occurrence costs the same whether it started
+  yesterday or years ago (rrule-go alone walks every occurrence
+  since DTSTART).
+- **Payloads of recent revisions** (`Data`, `Metadata`), keyed
+  by schedule, `UpdatedAt` and `Version`, for stores that can
+  load schedules without them (`storage.LightScheduleLoader`).
+  A schedule firing often is then checked against storage
+  without reading and decoding its payload again. Saves by this
+  instance drop their entry; a save elsewhere changes
+  `UpdatedAt` (and, from the bridge, `Version`), so it is read
+  in full again.
+
+The heap itself
 
 It is merely a temporal execution index of a window of time:
 
@@ -557,9 +582,9 @@ flowchart LR
   backlog waits for the more important ones.
 
 The heap stays a binary heap: popping and pushing an entry
-costs about 2.5 µs with a million entries, and the scheduler
-fires about 400,000 occurrences per second against the memory
-store, so storage round trips, not the heap, bound throughput.
+costs a few µs with a million entries, and storage round trips,
+not the heap, bound throughput (see `make loadtest` and
+`make e2e` for figures on a given machine).
 
 ---
 
@@ -939,11 +964,12 @@ Instances split the schedules into 256 shards
 
 # Broker scheduler mode
 
-`cmd/hydra-scheduler` makes hydra the scheduler of NATS
-JetStream streams. It is built from the scheduler alone
-(package `scheduling`), the `bridge` and the NATS adapter: no
-job queue, worker pool or dead letters, and only schedules in
-the store.
+`cmd/hydra-scheduler` makes hydra the scheduler of a message
+broker (NATS JetStream for now); [SCHEDULER.md](SCHEDULER.md)
+explains it without the internals. It is built from the
+scheduler alone (package `scheduling`), the `bridge` and a
+transport adapter: no job queue, worker pool or dead letters,
+and only schedules in the store.
 
 ```mermaid
 flowchart LR
@@ -993,6 +1019,94 @@ flowchart LR
 - Consumers tell occurrences (`ce-hydraschedule`) from
   definitions (`ce-recurrence*`) by headers.
 
+## The bridge
+
+Package `bridge` translates between a broker and the
+scheduler, and knows no broker: it works on its own `Message`
+(subject, `Header`, body) and publishes through a `Publisher`
+interface.
+
+- **Inbound**, `Handle` takes a batch of messages, reads the
+  `recurrence*` attributes of those under the prefix, applies
+  their lifecycle (create, replace, pause, resume, cancel,
+  delete) in memory and saves every schedule it changed in one
+  write. It returns one outcome per message: ack, discard
+  (breaks the contract) or retry (store failed).
+- **Outbound**, `Deliver` turns due occurrences into messages
+  on the subject without the prefix, same body and headers, new
+  `ce-id` and `ce-time`, `ce-hydra*` attributes, and publishes
+  them in one batch.
+- `Key` gives the schedule key of a message, so an adapter can
+  keep the changes of one schedule in order.
+
+A transport adapter only consumes (feeding `Handle`, acking by
+outcome) and publishes (implementing `Publisher`): Kafka,
+RabbitMQ or Redis Streams would plug in there, leaving the
+bridge, the scheduler and the store untouched.
+
+## Transports and configuration
+
+As with the transports of a NestJS microservice, the scheme of
+`BROKER_URL` picks the adapter (`nats://n1:4222,n2:4222`: the
+scheme is written once, servers after the first take it). The
+configuration has two layers:
+
+| Setting               | Meaning                                     | NATS                                           | Kafka (planned)     |
+| --------------------- | ------------------------------------------- | ---------------------------------------------- | ------------------- |
+| `SCHEDULE_SOURCES`    | where definitions are published             | streams                                        | topics              |
+| `SCHEDULE_PREFIX`     | marks a definition; removed for occurrences | subject prefix                                 | topic prefix        |
+| `SCHEDULE_GROUP`      | consumer group the replicas share           | durable consumer                               | `group.id`          |
+| `SCHEDULE_START_FROM` | where a new group starts (`new`, `all`)     | deliver policy                                 | `auto.offset.reset` |
+| `<TRANSPORT>_*`       | the transport's own settings                | `NATS_SUBJECTS`, `NATS_CREDS`, `NATS_TLS_*`... | `KAFKA_SASL_*`...   |
+
+Adapters register themselves (`registerTransport`), as stores
+do, receive the common settings and read their own. One
+validates what only it knows: NATS requires the prefix to be
+whole subject tokens (`schedule.`) and the filters to lie under
+it.
+
+## Scaling
+
+Replicas share the store (Redis, Valkey, Dragonfly or
+PostgreSQL) and the consumer group:
+
+- The broker splits the definitions: each is delivered to one
+  replica of the group. Two changes of one schedule may reach
+  different replicas and be processed in either order; the
+  versioned upserts (see Versioned upserts) make the outcome
+  the same, since a change older than the stored one is
+  rejected as stale.
+- hydra splits the occurrences by shard (see Running several
+  instances): each replica fires only the shards it owns, and
+  the atomic claim keeps an occurrence unique while shards
+  move.
+
+## Shutdown
+
+On `SIGTERM` or `SIGINT`, the process context ends and:
+
+1. The broker consumers drain: no new definition is taken.
+   Definitions already received are still processed and
+   acknowledged with a context of their own, cancelled after
+   `SHUTDOWN_TIMEOUT` (`natsbroker.Config.DrainTimeout`); the
+   rest are acknowledged as retries and redelivered.
+2. The scheduler fires no new batch. The batch under way keeps
+   a context of its own for up to `SHUTDOWN_TIMEOUT`
+   (`Scheduler.SetDrainTimeout`), so it is delivered and
+   claimed rather than cut between the two, where its
+   occurrences would be published twice.
+3. `Service.Stop` waits for that, bounded by its context, and
+   leaves the cluster, handing the shards over at once.
+4. The broker connection drains (buffered acknowledgements
+   reach the server) and closes; then the store.
+
+Steps 1 and 2 run together from the signal on, so the whole
+sequence takes `SHUTDOWN_TIMEOUT` plus 2 s per closing step at
+most. What is cut past it is not lost: definitions are
+redelivered and occurrences fired again, at least once. The
+job queue (package `hydra`) gets the same drain from the
+scheduler, and its `Stop` is bounded by its context.
+
 ```mermaid
 stateDiagram-v2
     [*] --> active: create
@@ -1018,10 +1132,13 @@ stateDiagram-v2
 Broker-side figures (consumer lag, redeliveries, stream rates)
 come from the broker's own monitoring, e.g. NATS `/jsz` and
 `prometheus-nats-exporter`. `hydra-scheduler` exposes what only
-hydra knows on an optional internal port (`HYDRA_HTTP_ADDR`):
+hydra knows on an optional internal admin port (`ADMIN_ADDR`):
 
-- `/healthz`: process alive.
-- `/readyz`: broker connected and store reachable.
+- `/livez`: process alive (`hydra-scheduler probe -live`).
+- `/readyz`: broker connected, every stream consumed and store
+  reachable (`probe -ready`).
+- `/healthz`: ready, and no schedule's delivery stalled: its
+  occurrences go out (`probe -healthy`).
 - `/metrics`: messages ignored; definitions by action
   (registered, replaced, duplicate, conflict, paused, resumed,
   cancelled, deleted, unknown, stale, invalid); occurrences

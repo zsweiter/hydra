@@ -1,0 +1,244 @@
+package scheduler
+
+import (
+	"container/heap"
+	"context"
+
+	"time"
+
+	"github.com/zsweiter/hydra/domain"
+	"github.com/zsweiter/hydra/internal/rule"
+	"github.com/zsweiter/hydra/pkg/logger"
+	"github.com/zsweiter/hydra/storage"
+)
+
+// push inserts entry into the heap or the backlog, replacing
+// any entry of the same schedule so reloads and lost claims
+// never duplicate it.
+func (s *Scheduler) push(entry *HeapEntry, backlog bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushLocked(entry, backlog)
+}
+
+func (s *Scheduler) pushLocked(entry *HeapEntry, backlog bool) {
+	s.removeLocked(entry.ScheduleID)
+
+	entry.inBacklog = backlog
+	if backlog {
+		heap.Push(s.backlog, entry)
+	} else {
+		heap.Push(s.heap, entry)
+	}
+	s.entries[entry.ScheduleID] = entry
+}
+
+func (s *Scheduler) removeLocked(scheduleID string) {
+	delete(s.firing, scheduleID)
+	entry, ok := s.entries[scheduleID]
+	if !ok {
+		return
+	}
+	delete(s.entries, scheduleID)
+	if entry.inBacklog {
+		heap.Remove(s.backlog, entry.Index)
+	} else {
+		heap.Remove(s.heap, entry.Index)
+	}
+}
+
+// forget drops a schedule from memory until it is loaded again.
+func (s *Scheduler) forget(scheduleID string) {
+	s.mu.Lock()
+	s.removeLocked(scheduleID)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) owns(scheduleID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownsLocked(scheduleID)
+}
+
+func (s *Scheduler) ownsLocked(scheduleID string) bool {
+	return s.shardSet == nil || s.shardSet[domain.ScheduleShard(scheduleID)]
+}
+
+func (s *Scheduler) compile(sch *domain.JobSchedule) (domain.CompiledSchedule, bool) {
+	c, err := rule.Compile(sch.Rule)
+	if err != nil {
+		// A stored rule that no longer parses (e.g. a zone
+		// removed from tzdata): the schedule is left alone.
+		s.log.Warn("skipping schedule with invalid rule", logger.Fields{"schedule": sch.ID, "error": err.Error()})
+		return nil, false
+	}
+	return c, true
+}
+
+// entryFor builds the entry of a loaded schedule, reusing the
+// compiled rule of old while the schedule is unchanged.
+func (s *Scheduler) entryFor(sch *domain.JobSchedule, old *HeapEntry) *HeapEntry {
+	if sch.ShouldFinish() {
+		return nil
+	}
+	var c domain.CompiledSchedule
+	if old != nil && old.compiled != nil && old.UpdatedAt.Equal(sch.UpdatedAt) {
+		c = old.compiled
+	} else {
+		var ok bool
+		if c, ok = s.compile(sch); !ok {
+			return nil
+		}
+	}
+
+	return HeapEntryFromSchedule(sch, c)
+}
+
+func (s *Scheduler) shardFilter() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shards
+}
+
+// reload replaces the heaps with the owned active schedules
+// due within the window, and plans the next load.
+func (s *Scheduler) reload(ctx context.Context) error {
+	now := time.Now().UTC()
+	until := now.Add(s.window)
+	schedules, err := s.storage.LoadDueSchedules(ctx, storage.DueQuery{
+		Before: until,
+		Shards: s.shardFilter(),
+		Limit:  s.windowLimit,
+	})
+	if err != nil {
+		s.storeError("load window", err)
+		s.refillAt = now.Add(claimRetryDelay)
+		return err
+	}
+
+	// More schedules are due than fit: the window ends at the
+	// last one loaded, and the rest come with the next load.
+	s.truncated = len(schedules) >= s.windowLimit
+	if s.truncated {
+		until = now
+		if last := schedules[len(schedules)-1].NextRunAt; last != nil {
+			until = *last
+		}
+	}
+
+	s.mu.Lock()
+	old := s.entries
+	s.mu.Unlock()
+
+	h := &ScheduleHeap{}
+	entries := make(map[string]*HeapEntry, len(schedules))
+	for _, sch := range schedules {
+		if entry := s.entryFor(sch, old[sch.ID]); entry != nil {
+			heap.Push(h, entry)
+			entries[sch.ID] = entry
+		}
+	}
+
+	s.mu.Lock()
+	s.heap = h
+	s.backlog = &BacklogHeap{}
+	s.entries = entries
+	s.mu.Unlock()
+
+	s.horizon = until
+	s.lastSync = now
+	s.extensions = 0
+	s.planRefill(now, until)
+	return nil
+}
+
+// extend loads the schedules that entered the window since
+// the last load, without reloading those already in it. A
+// truncated window, or every fullReloadEvery extensions, is
+// reloaded in full instead.
+func (s *Scheduler) extend(ctx context.Context) error {
+	if s.truncated || s.extensions >= fullReloadEvery {
+		return s.reload(ctx)
+	}
+
+	now := time.Now().UTC()
+	until := now.Add(s.window)
+	schedules, err := s.storage.LoadDueSchedules(ctx, storage.DueQuery{
+		After:  s.horizon,
+		Before: until,
+		Shards: s.shardFilter(),
+		Limit:  s.windowLimit,
+	})
+	if err != nil {
+		s.storeError("load window", err)
+		s.refillAt = now.Add(claimRetryDelay)
+		return err
+	}
+	if len(schedules) >= s.windowLimit {
+		return s.reload(ctx)
+	}
+
+	s.mu.Lock()
+	for _, sch := range schedules {
+		if _, ok := s.entries[sch.ID]; ok {
+			continue
+		}
+		if entry := s.entryFor(sch, nil); entry != nil {
+			s.pushLocked(entry, false)
+		}
+	}
+	s.mu.Unlock()
+
+	s.horizon = until
+	s.extensions++
+	s.planRefill(now, until)
+	return nil
+}
+
+func (s *Scheduler) planRefill(now, until time.Time) {
+	s.refillAt = now.Add(s.window / 2)
+	if s.truncated {
+		// Reload by the end of the truncated window, or sooner
+		// once the heap drains (see Run), but never in a loop.
+		if limit := now.Add(claimRetryDelay); until.Before(limit) {
+			until = limit
+		}
+		if until.Before(s.refillAt) {
+			s.refillAt = until
+		}
+	}
+}
+
+// sync loads the schedules of the window saved since the last
+// sync (by other instances) and replaces their entries.
+func (s *Scheduler) sync(ctx context.Context) error {
+	now := time.Now().UTC()
+	schedules, err := s.storage.LoadDueSchedules(ctx, storage.DueQuery{
+		Before:       s.horizon,
+		Shards:       s.shardFilter(),
+		Limit:        s.windowLimit,
+		ChangedSince: s.lastSync.Add(-syncOverlap),
+	})
+	if err != nil {
+		s.storeError("sync window", err)
+		return err
+	}
+	if len(schedules) >= s.windowLimit {
+		return s.reload(ctx)
+	}
+
+	s.mu.Lock()
+	for _, sch := range schedules {
+		old := s.entries[sch.ID]
+		if old != nil && old.UpdatedAt.Equal(sch.UpdatedAt) {
+			continue
+		}
+		if entry := s.entryFor(sch, old); entry != nil {
+			s.pushLocked(entry, false)
+		}
+	}
+	s.mu.Unlock()
+
+	s.lastSync = now
+	return nil
+}

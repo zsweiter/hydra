@@ -9,7 +9,7 @@ require (
 	github.com/cloudevents/sdk-go/protocol/nats_jetstream/v2 v2.16.2
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/nats-io/nats.go v1.45.0
-	github.com/zsweiter/hydra v0.2.0
+	github.com/zsweiter/hydra v0.2.5
 )
 
 require (
@@ -25,4 +25,4 @@ require (
 	golang.org/x/sys v0.35.0 // indirect
 )
 
-replace github.com/zsweiter/hydra v0.2.0 => ../..
+replace github.com/zsweiter/hydra v0.2.5 => ../..

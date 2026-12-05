@@ -41,6 +41,7 @@ func encodeTemplate(h Header) string {
 		b.WriteByte(':')
 		b.WriteString(s)
 	}
+
 	for _, k := range keys {
 		field(k)
 		b.WriteString(strconv.Itoa(len(h[k])))
@@ -49,6 +50,7 @@ func encodeTemplate(h Header) string {
 			field(v)
 		}
 	}
+
 	return b.String()
 }
 
@@ -60,8 +62,12 @@ func decodeTemplate(s string, extra int) (Header, []string, error) {
 	if !ok {
 		return nil, nil, errTemplate
 	}
+
 	values, rest, ok := number(rest, ';')
-	if !ok {
+	// Every key and value takes at least two bytes ("0:"), so
+	// counts beyond the length are corrupt: allocating them
+	// could exhaust memory.
+	if !ok || groups > len(rest) || values > len(rest) || extra < 0 {
 		return nil, nil, errTemplate
 	}
 
@@ -85,9 +91,11 @@ func decodeTemplate(s string, extra int) (Header, []string, error) {
 		h[k] = vals[used : used+n : used+n]
 		used += n
 	}
+
 	if rest != "" || used != values {
 		return nil, nil, errTemplate
 	}
+
 	return h, vals[values:], nil
 }
 
@@ -97,10 +105,12 @@ func number(s string, sep byte) (int, string, bool) {
 	if i <= 0 {
 		return 0, s, false
 	}
+
 	n, err := strconv.Atoi(s[:i])
 	if err != nil || n < 0 {
 		return 0, s, false
 	}
+
 	return n, s[i+1:], true
 }
 
@@ -110,6 +120,7 @@ func field(s string) (string, string, bool) {
 	if !ok || n > len(rest) {
 		return "", s, false
 	}
+
 	return rest[:n], rest[n:], true
 }
 

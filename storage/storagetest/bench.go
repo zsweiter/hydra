@@ -2,6 +2,7 @@ package storagetest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,14 @@ func Bench(b *testing.B, newStore BenchFactory) {
 	run("ClaimOccurrence", benchClaimOccurrence)
 	run("ClaimOccurrencesBatch500", benchClaimBatch)
 	run("LoadDueWindow", benchLoadDue)
+	run("LoadDueDense", benchLoadDueDense)
 	run("LoadSchedules500", benchLoadSchedules)
-	run("FirePeakDirect", benchFirePeak(true))
-	run("FirePeakOutbox", benchFirePeak(false))
+	run("LoadSchedules500Bridge", benchLoadBridge(false))
+	run("LoadSchedulesLight500Bridge", benchLoadBridge(true))
+	run("FirePeakDirect", benchFirePeak(true, 0))
+	run("FirePeakDirectClaim1", benchFirePeak(true, 1))
+	run("FirePeakDirectClaim4", benchFirePeak(true, 4))
+	run("FirePeakOutbox", benchFirePeak(false, 0))
 }
 
 func benchJob(prefix string, i int) *domain.Job {
@@ -167,16 +173,35 @@ func saveDue(b *testing.B, s storage.Storage, prefix string, n int, at time.Time
 	b.Helper()
 	ctx := context.Background()
 	ids := make([]string, n)
+	// Saved in batches: one by one, a peak of a few hundred
+	// thousand would take minutes to set up on a store that
+	// syncs every write.
+	batch := make([]*domain.JobSchedule, 0, 1000)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		errs, err := s.SaveSchedules(ctx, batch)
+		if err == nil {
+			err = errors.Join(errs...)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+		batch = batch[:0]
+	}
 	for i := range n {
 		ids[i] = fmt.Sprintf("%s-%06d", prefix, i)
 		sch := domain.NewJobSchedule(ids[i], "reminders", []byte(`{"text":"take your medication"}`),
 			domain.NewCronScheduleRule("0 9 * * *"))
 		sch.Queue = "bench"
 		sch.NextRunAt = &at
-		if err := s.SaveSchedule(ctx, &sch); err != nil {
-			b.Fatal(err)
+		batch = append(batch, &sch)
+		if len(batch) == cap(batch) {
+			flush()
 		}
 	}
+	flush()
 	return ids
 }
 
@@ -235,6 +260,103 @@ func benchLoadDue(b *testing.B, s storage.Storage) {
 	}
 }
 
+// A dense window, as at a peak: 20000 schedules due within a
+// minute, spread over every shard, loaded 5000 at a time (the
+// window limit). Stores that read each shard separately (Redis)
+// must merge them and read only the first 5000.
+func benchLoadDueDense(b *testing.B, s storage.Storage) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	const n, limit = 20_000, 5_000
+	batch := make([]*domain.JobSchedule, 0, 500)
+	for i := range n {
+		next := now.Add(time.Duration(i%60_000) * time.Millisecond)
+		sch := domain.NewJobSchedule(fmt.Sprintf("d%06d", i), "d", []byte(`{"text":"payload"}`), domain.NewIntervalScheduleRule(time.Hour))
+		sch.Queue = "bench"
+		sch.NextRunAt = &next
+		batch = append(batch, &sch)
+		if len(batch) == cap(batch) || i == n-1 {
+			if _, err := s.SaveSchedules(ctx, batch); err != nil {
+				b.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+	}
+	before := now.Add(time.Minute)
+	b.ResetTimer()
+	for b.Loop() {
+		got, err := s.LoadDueSchedules(ctx, storage.DueQuery{Before: before, Limit: limit})
+		if err != nil || len(got) != limit {
+			b.Fatalf("got %d: %v", len(got), err)
+		}
+	}
+}
+
+// bridgeMetadata is what the broker bridge stores with a
+// schedule: its target, identity, revision bookkeeping and the
+// encoded header template of the messages it publishes.
+func bridgeMetadata(i int) map[string]string {
+	headers := `4,6;12:content-type1;16:application/json` +
+		`14:ce-specversion1;3:1.0` +
+		`7:ce-type1;38:com.example.billing.invoice.reminder.v1` +
+		`9:ce-source1;45:https://billing.example.com/schedules/reminder` +
+		`11:traceparent1;55:00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` +
+		`13:x-tenant-id1;36:7d4f6c8e-1b2a-4c3d-9e8f-a1b2c3d4e5f6`
+	return map[string]string{
+		"bridge.headers":     headers,
+		"bridge.target":      "billing.invoices.reminders",
+		"bridge.id":          fmt.Sprintf("invoice-reminder-%08d", i),
+		"bridge.offset":      "0",
+		"bridge.jitter":      "5s",
+		"bridge.revision":    "3",
+		"bridge.fingerprint": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+		"bridge.trace_id":    "4bf92f3577b34da6a3ce929d0e0e4736",
+	}
+}
+
+// Loading a fire batch of bridge schedules: 500 with realistic
+// metadata (8 keys, a ~300-byte header template) and a 200-byte
+// body, in full or, when the store supports it, without the
+// payload (storage.LightScheduleLoader).
+func benchLoadBridge(light bool) func(*testing.B, storage.Storage) {
+	return func(b *testing.B, s storage.Storage) {
+		ctx := context.Background()
+		load := s.LoadSchedules
+		if light {
+			ll, ok := s.(storage.LightScheduleLoader)
+			if !ok {
+				b.Skip("no storage.LightScheduleLoader")
+			}
+			load = ll.LoadSchedulesLight
+		}
+
+		body := []byte(`{"invoice":"INV-2026-000123","customer":"cus_9f86d081884c7d65","amount":129900,` +
+			`"currency":"EUR","due":"2026-12-31","template":"reminder-3","locale":"es-ES","channel":"email","ref":"r-0123456789","ok":1}`)
+		at := time.Now()
+		ids := make([]string, 500)
+		batch := make([]*domain.JobSchedule, 500)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("bridge-%06d", i)
+			sch := domain.NewJobSchedule(ids[i], "invoice-reminder", body, domain.NewCronScheduleRule("0 9 * * *"))
+			sch.Queue = "bench"
+			sch.NextRunAt = &at
+			sch.Metadata = bridgeMetadata(i)
+			batch[i] = &sch
+		}
+		if _, err := s.SaveSchedules(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+
+		b.ResetTimer()
+		for b.Loop() {
+			got, err := load(ctx, ids)
+			if err != nil || len(got) != 500 {
+				b.Fatalf("got %d: %v", len(got), err)
+			}
+		}
+	}
+}
+
 // Loading the payloads of a fire batch.
 func benchLoadSchedules(b *testing.B, s storage.Storage) {
 	ctx := context.Background()
@@ -252,16 +374,19 @@ func benchLoadSchedules(b *testing.B, s storage.Storage) {
 // same instant, fired until every occurrence is claimed. With
 // direct delivery nothing but the claims is written; with the
 // outbox every occurrence also stores a job. ns/op is per
-// occurrence.
-func benchFirePeak(direct bool) func(*testing.B, storage.Storage) {
+// occurrence. concurrency > 0 sets how many claim round trips
+// run at once (scheduler.SetFireBatch); 0 keeps the default.
+func benchFirePeak(direct bool, concurrency int) func(*testing.B, storage.Storage) {
 	return func(b *testing.B, s storage.Storage) {
 		ctx := context.Background()
 		n := max(b.N, 1)
 		saveDue(b, s, "fire", n, time.Now().Add(-time.Second).Truncate(time.Millisecond))
 
-		var claimed atomic.Int64
-		sched := scheduler.New(countingStore{s, &claimed}, nil)
+		// The store itself, not a wrapper: the scheduler uses
+		// its optional interfaces (light loads, claim limit).
+		sched := scheduler.New(s, nil)
 		sched.SetWindow(time.Minute, n)
+		sched.SetFireBatch(0, concurrency)
 		if direct {
 			sched.SetDirect(func(domain.QueueName) scheduler.DirectFunc {
 				return func(context.Context, []*domain.Job) []error { return nil }
@@ -277,30 +402,14 @@ func benchFirePeak(direct bool) func(*testing.B, storage.Storage) {
 		go func() { defer close(done); sched.Run(runCtx) }()
 
 		deadline := time.Now().Add(5 * time.Minute)
-		for claimed.Load() < int64(n) {
+		for sched.Stats().Claimed < int64(n) {
 			if time.Now().After(deadline) {
-				b.Fatalf("claimed %d of %d", claimed.Load(), n)
+				b.Fatalf("claimed %d of %d", sched.Stats().Claimed, n)
 			}
-			time.Sleep(time.Millisecond)
+			time.Sleep(2 * time.Millisecond)
 		}
 		b.StopTimer()
 		cancel()
 		<-done
 	}
-}
-
-// countingStore counts the occurrences claimed.
-type countingStore struct {
-	storage.Storage
-	claimed *atomic.Int64
-}
-
-func (c countingStore) ClaimOccurrences(ctx context.Context, claims []storage.Claim) ([]bool, error) {
-	ok, err := c.Storage.ClaimOccurrences(ctx, claims)
-	for i := range ok {
-		if ok[i] {
-			c.claimed.Add(int64(claims[i].Generated))
-		}
-	}
-	return ok, err
 }

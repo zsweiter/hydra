@@ -1,4 +1,21 @@
+# Only what the scheduler build needs goes to Docker: a smaller
+# context, and edits to docs or tests do not invalidate the
+# build cache.
 .git
+.github
 **/*.db
 **/*.db-*
 bin/
+bench/
+docs/
+scripts/
+# go.work lists examples: keep its module files only.
+examples/*
+!examples/go.mod
+!examples/go.sum
+*.md
+**/*.test
+**/*.out
+**/*.pprof
+**/testdata/
+cmd/hydra-scheduler/hydra-scheduler

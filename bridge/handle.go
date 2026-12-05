@@ -2,12 +2,10 @@ package bridge
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"maps"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +13,7 @@ import (
 
 	"github.com/zsweiter/hydra/contract"
 	"github.com/zsweiter/hydra/domain"
-	"github.com/zsweiter/hydra/internal/parsers"
+
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/scheduling"
 	"github.com/zsweiter/hydra/storage"
@@ -90,6 +88,7 @@ func hasRecurrence(attrs map[string]string) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -107,33 +106,16 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	t := &txn{bridge: b, states: map[string]*keyState{}}
 	var keys []string
 	for i, msg := range msgs {
-		attrs := b.Attributes(msg.Header)
-		if !hasRecurrence(attrs) {
-			b.metrics.MessagesIgnored.Add(1)
-			b.log.Debug("ignoring message without recurrence", logger.Fields{"subject": msg.Subject, "id": msg.ID})
-			continue
-		}
-
-		subject, ok := b.Subject(msg.Subject)
+		it, res, ok := b.read(i, msg)
 		if !ok {
-			results[i] = b.discard(msg, fmt.Errorf("%w: definitions are published under %q, not on %s", contract.ErrInvalid, b.prefix, msg.Subject))
+			results[i] = res
 			continue
 		}
-		def, err := contract.ParseDefinition(attrs)
-		if err == nil && b.prefix != "" && strings.HasPrefix(def.Target, b.prefix) {
-			// Occurrences there would come back as definitions.
-			err = fmt.Errorf("%w: %s %s is under the definitions prefix %q", contract.ErrInvalid, contract.AttrTarget, def.Target, b.prefix)
+		if _, ok := t.states[it.key]; !ok {
+			t.states[it.key] = &keyState{}
+			keys = append(keys, it.key)
 		}
-		if err != nil {
-			results[i] = b.discard(msg, err)
-			continue
-		}
-		key := ScheduleKey(subject, def.ID)
-		if _, ok := t.states[key]; !ok {
-			t.states[key] = &keyState{}
-			keys = append(keys, key)
-		}
-		t.items = append(t.items, item{index: i, msg: msg, subject: subject, def: def, attrs: attrs, key: key})
+		t.items = append(t.items, it)
 	}
 	if len(t.items) == 0 {
 		return results
@@ -162,7 +144,7 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	}
 
 	for _, it := range t.items {
-		results[it.index] = t.apply(it)
+		results[it.index] = t.applySafely(it)
 	}
 
 	writes, owners := t.writes()
@@ -200,6 +182,53 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 		}
 	}
 	return results
+}
+
+// read parses one inbound message into an item. It reports
+// false with the message's result when there is nothing to
+// apply: no recurrence (ignored), or a definition breaking the
+// contract (discarded). A panic while reading discards the
+// message instead of crashing the process on every redelivery.
+func (b *Bridge) read(i int, msg Message) (it item, res Result, ok bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			res, ok = b.discard(msg, fmt.Errorf("%w: %v", contract.ErrInvalid, p)), false
+		}
+	}()
+
+	attrs := b.Attributes(msg.Header)
+	if !hasRecurrence(attrs) {
+		b.metrics.MessagesIgnored.Add(1)
+		b.log.Debug("ignoring message without recurrence", logger.Fields{"subject": msg.Subject, "id": msg.ID})
+		return it, Result{Outcome: Ack}, false
+	}
+
+	subject, found := b.Subject(msg.Subject)
+	if !found {
+		return it, b.discard(msg, fmt.Errorf("%w: definitions are published under %q, not on %s", contract.ErrInvalid, b.prefix, msg.Subject)), false
+	}
+	def, err := contract.ParseDefinition(attrs)
+	if err == nil && b.prefix != "" && strings.HasPrefix(def.Target, b.prefix) {
+		// Occurrences there would come back as definitions.
+		err = fmt.Errorf("%w: %s %s is under the definitions prefix %q", contract.ErrInvalid, contract.AttrTarget, def.Target, b.prefix)
+	}
+	if err != nil {
+		return it, b.discard(msg, err), false
+	}
+	return item{index: i, msg: msg, subject: subject, def: def, attrs: attrs, key: ScheduleKey(subject, def.ID)}, Result{}, true
+}
+
+// applySafely is apply, discarding the message if it panics.
+func (t *txn) applySafely(it item) (res Result) {
+	st := t.states[it.key]
+	before := st.cur
+	defer func() {
+		if p := recover(); p != nil {
+			st.cur = before
+			res = t.bridge.discard(it.msg, fmt.Errorf("%w: %v", contract.ErrInvalid, p))
+		}
+	}()
+	return t.apply(it)
 }
 
 func (b *Bridge) discard(msg Message, err error) Result {
@@ -318,11 +347,26 @@ func (t *txn) apply(it item) Result {
 		return t.changeState(it, st, trace)
 	}
 
-	sch, err := b.build(it, trace)
+	fp := fingerprint(it.attrs, it.target(), it.msg.Data)
+	if cur != nil && cur.Status != domain.ScheduleCancelled && cur.Metadata[metaFingerprint] == fp {
+		// The same definition again: a producer retry or a
+		// redelivery. Only the version moves, so an older change
+		// processed after this one stays stale. Recognised
+		// before building anything: redeliveries are cheap.
+		if it.msg.Version > cur.Version {
+			next := clone(cur)
+			next.Version = it.msg.Version
+			st.cur = next
+			return t.done(it, st, effect{name: "duplicate", trace: trace})
+		}
+		b.metrics.DefinitionsDuplicate.Add(1)
+		return Result{Outcome: Ack}
+	}
+
+	sch, err := b.build(it, trace, fp)
 	if err != nil {
 		return b.discard(it.msg, err)
 	}
-	fp := sch.Metadata[metaFingerprint]
 
 	revision := 1
 	switch {
@@ -334,19 +378,6 @@ func (t *txn) apply(it item) Result {
 		if !isTombstone(cur) {
 			sch.Metadata[metaPrevious] = t.archive(cur, trace)
 		}
-
-	case cur.Metadata[metaFingerprint] == fp:
-		// The same definition again: a producer retry or a
-		// redelivery. Only the version moves, so an older change
-		// processed after this one stays stale.
-		if it.msg.Version > cur.Version {
-			next := clone(cur)
-			next.Version = it.msg.Version
-			st.cur = next
-			return t.done(it, st, effect{name: "duplicate", trace: trace})
-		}
-		b.metrics.DefinitionsDuplicate.Add(1)
-		return Result{Outcome: Ack}
 
 	case it.def.Action == contract.ActionCreate && cur.Status != domain.ScheduleFinished:
 		// A live schedule cannot be overwritten by a create; one
@@ -364,324 +395,3 @@ func (t *txn) apply(it item) Result {
 	st.cur = sch
 	return t.done(it, st, effect{name: "registered", revision: revision, trace: trace})
 }
-
-// archive keeps a copy of the current revision of a schedule
-// before it is replaced, and returns its ID. The ID derives from
-// the revision, so archiving again (a redelivery) overwrites the
-// same copy.
-func (t *txn) archive(cur *domain.JobSchedule, trace string) string {
-	old := clone(cur)
-	old.ID = revisionID(cur.ID, Revision(cur))
-	old.Metadata[metaSupersededBy] = trace
-	old.Metadata[metaSupersededAt] = t.bridge.now().UTC().Format(time.RFC3339Nano)
-	old.Status = domain.ScheduleArchived
-	old.NextRunAt = nil
-	old.Version = 0
-	t.archives = append(t.archives, old)
-	return old.ID
-}
-
-// changeState applies pause, resume, cancel and delete.
-func (t *txn) changeState(it item, st *keyState, trace string) Result {
-	b := t.bridge
-	cur := st.cur
-	action := it.def.Action
-
-	if action == contract.ActionDelete {
-		// Archived revisions are numbered 1 .. current-1.
-		if cur != nil {
-			for r := 1; r < Revision(cur); r++ {
-				t.deletes = append(t.deletes, revisionID(it.key, r))
-			}
-		}
-		st.cur = tombstone(it, cur, trace, action, b.now())
-		return t.done(it, st, effect{name: action, trace: trace})
-	}
-
-	if cur == nil || isTombstone(cur) {
-		if action == contract.ActionCancel {
-			// A cancel can be processed before the definition it
-			// cancels; the tombstone's version rejects it later.
-			st.cur = tombstone(it, cur, trace, action, b.now())
-			return t.done(it, st, effect{name: action, trace: trace})
-		}
-		if !it.msg.Time.IsZero() && b.now().Sub(it.msg.Time) < unknownGrace {
-			b.log.Debug("schedule not found yet, redelivering", logger.Fields{"id": it.key, "action": action})
-			return Result{Outcome: Retry, Err: fmt.Errorf("%s %s: schedule not found yet", action, it.key)}
-		}
-		b.metrics.DefinitionsUnknown.Add(1)
-		b.log.Warn("discarding change of unknown schedule", logger.Fields{"id": it.key, "action": action})
-		return Result{Outcome: Discard, Err: fmt.Errorf("%w %s (%s)", ErrUnknownSchedule, it.key, action)}
-	}
-
-	next := clone(cur)
-	switch action {
-	case contract.ActionPause:
-		if cur.Status != domain.ScheduleActive {
-			return Result{Outcome: Ack}
-		}
-		next.Status = domain.SchedulePaused
-
-	case contract.ActionResume:
-		if cur.Status != domain.SchedulePaused {
-			return Result{Outcome: Ack}
-		}
-		// Continue after now: occurrences due while paused are
-		// skipped, whatever the misfire policy.
-		at, ok, err := scheduling.FirstAfter(cur.Rule, b.now())
-		if err != nil {
-			return b.discard(it.msg, err)
-		}
-		next.Status, next.NextRunAt = domain.ScheduleActive, &at
-		if !ok {
-			next.Status, next.NextRunAt = domain.ScheduleFinished, nil
-		}
-
-	case contract.ActionCancel:
-		if cur.Status == domain.ScheduleCancelled {
-			return Result{Outcome: Ack}
-		}
-		next.Status = domain.ScheduleCancelled
-	}
-
-	next.Version = it.msg.Version
-	next.Metadata[metaStateAction] = action
-	next.Metadata[metaStateTrace] = trace
-	next.Metadata[metaStateAt] = b.now().UTC().Format(time.RFC3339Nano)
-	st.cur = next
-	return t.done(it, st, effect{name: action, trace: trace})
-}
-
-// tombstone is a cancelled record without rule or payload: its
-// version rejects a definition older than the cancel or delete
-// processed after it (another instance, a redelivery), instead
-// of reviving the schedule.
-func tombstone(it item, cur *domain.JobSchedule, trace, action string, now time.Time) *domain.JobSchedule {
-	meta := map[string]string{
-		metaStateAction: action,
-		metaStateTrace:  trace,
-		metaStateAt:     now.UTC().Format(time.RFC3339Nano),
-	}
-	if cur != nil {
-		meta[metaRevision] = strconv.Itoa(Revision(cur))
-		if action != contract.ActionDelete {
-			meta[metaPrevious] = cur.Metadata[metaPrevious]
-		}
-	}
-	if action == contract.ActionDelete {
-		meta[metaDeleted] = "true"
-	}
-	return &domain.JobSchedule{
-		ID:       it.key,
-		Name:     it.subject,
-		Status:   domain.ScheduleCancelled,
-		Version:  it.msg.Version,
-		Metadata: meta,
-	}
-}
-
-// build turns a create or replace into a schedule.
-func (b *Bridge) build(it item, trace string) (*domain.JobSchedule, error) {
-	d, msg := it.def, it.msg
-
-	anchor := msg.Time
-	if anchor.IsZero() {
-		anchor = b.now()
-	}
-	jitter := jitterFor(it.key, d.Jitter)
-
-	var rule domain.ScheduleRule
-	switch d.Type {
-	case contract.TypeOnce:
-		at, err := onceAt(d.Rule, anchor)
-		if err != nil {
-			return nil, err
-		}
-		rule = domain.NewOnceScheduleRule(at)
-	case contract.TypeInterval:
-		every, err := contract.ParseDuration(d.Rule)
-		if err != nil || every <= 0 {
-			return nil, fmt.Errorf("%w: interval %q must be a positive ISO 8601 duration", contract.ErrInvalid, d.Rule)
-		}
-		rule = domain.NewIntervalScheduleRule(every)
-	case contract.TypeCron:
-		rule = domain.NewCronScheduleRule(d.Rule)
-	case contract.TypeRRule:
-		rule = domain.NewRRuleScheduleRule(d.Rule)
-	}
-
-	if d.Type != contract.TypeOnce {
-		// Anchoring to the message keeps RRULE and interval
-		// occurrences aligned across restarts and redeliveries.
-		start := anchor
-		if d.Start != nil {
-			start = *d.Start
-		}
-		rule = rule.WithStartAt(start)
-		if d.End != nil {
-			rule = rule.WithEndAt(*d.End)
-		}
-		// Default to UTC rather than the host's zone, so every
-		// instance computes the same occurrences.
-		tz := d.Timezone
-		if tz == "" {
-			tz = "UTC"
-		}
-		if _, err := parsers.LoadLocation(tz); err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", contract.ErrInvalid, contract.AttrTimezone, err)
-		}
-		rule = rule.WithTimezone(tz)
-	}
-	rule = rule.WithOffset(d.Offset + jitter)
-	if err := scheduling.Validate(rule); err != nil {
-		return nil, fmt.Errorf("%w: %v", contract.ErrInvalid, err)
-	}
-
-	target := d.Target
-	if target == "" {
-		target = it.subject
-	}
-
-	// Stored headers are republished as they came, without the
-	// recurrence: the definition's own attributes, the event's
-	// and the application's. CloudEvents headers are lowercased,
-	// and those every occurrence sets are left out, so
-	// occurrences set them without looking for other spellings.
-	headers := make(Header, len(msg.Header))
-	for k, v := range msg.Header {
-		if name, ok := b.binding.Attribute(k); ok {
-			if strings.HasPrefix(name, contract.RecurrencePrefix) || b.occurrenceAttr(name) {
-				continue
-			}
-			k = strings.ToLower(k)
-		}
-		headers[k] = append(headers[k], v...)
-	}
-
-	sch := domain.NewJobSchedule(it.key, target, msg.Data, rule)
-	sch.Metadata = map[string]string{
-		metaHeader:      encodeTemplate(headers),
-		metaTarget:      target,
-		metaID:          d.ID,
-		metaOffset:      d.Offset.String(),
-		metaJitter:      jitter.String(),
-		metaTrace:       trace,
-		metaFingerprint: fingerprint(it.attrs, target, msg.Data),
-	}
-	sch.MisfirePolicy = misfire(d.Misfire)
-	sch.MaxJobs = d.Count
-	sch.Priority = d.Priority
-	sch.Version = msg.Version
-	return &sch, nil
-}
-
-// onceAt resolves the time of a once rule: an RFC 3339 time, an
-// ISO 8601 delay from anchor, or anchor itself when empty.
-func onceAt(rule string, anchor time.Time) (time.Time, error) {
-	if rule == "" {
-		return anchor, nil
-	}
-	if t, err := time.Parse(time.RFC3339Nano, rule); err == nil {
-		return t, nil
-	}
-	if delay, err := contract.ParseDuration(rule); err == nil {
-		return anchor.Add(delay), nil
-	}
-	return time.Time{}, fmt.Errorf("%w: once rule %q is neither an RFC 3339 time nor an ISO 8601 duration", contract.ErrInvalid, rule)
-}
-
-func misfire(policy string) domain.MisfirePolicy {
-	switch policy {
-	case contract.MisfireSkip:
-		return domain.MisfireSkip
-	case contract.MisfireCatchUp:
-		return domain.MisfireCatchUp
-	default:
-		return domain.MisfireRunOnce
-	}
-}
-
-// fingerprint identifies a definition as sent, so a repeat is
-// recognised whatever event carries it: its recurrence
-// attributes (but the action), what the event is (type,
-// source, content type), where it goes and its data. Event ids,
-// times and traces differ between retries and are left out.
-func fingerprint(attrs map[string]string, target string, data []byte) string {
-	names := make([]string, 0, len(attrs))
-	for name := range attrs {
-		if strings.HasPrefix(name, contract.RecurrencePrefix) && name != contract.AttrAction {
-			names = append(names, name)
-		}
-	}
-	slices.Sort(names)
-
-	h := sha256.New()
-	for _, name := range names {
-		fmt.Fprintf(h, "%s=%s\x00", name, attrs[name])
-	}
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00", attrs[contract.AttrType], attrs[contract.AttrSource],
-		attrs[contract.AttrDataContentType], target)
-	h.Write(data)
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
-// traceID picks who made a change: the trace of a W3C
-// traceparent (version-traceid-spanid-flags), else the event id.
-func traceID(attrs map[string]string) string {
-	if parts := strings.Split(attrs[contract.AttrTraceParent], "-"); len(parts) == 4 && len(parts[1]) == 32 {
-		return parts[1]
-	}
-	return attrs[contract.AttrID]
-}
-
-// jitterFor gives each schedule a fixed shift in [0, max),
-// derived from its key, so it fires at the same point of the
-// spread on every instance.
-func jitterFor(key string, max time.Duration) time.Duration {
-	steps := uint64(max / time.Millisecond) // stores keep milliseconds
-	if steps == 0 {
-		return 0
-	}
-	h := fnv.New64a()
-	h.Write([]byte(key))
-	return time.Duration(h.Sum64()%steps) * time.Millisecond
-}
-
-func clone(sch *domain.JobSchedule) *domain.JobSchedule {
-	c := *sch
-	c.Metadata = maps.Clone(sch.Metadata)
-	if c.Metadata == nil {
-		c.Metadata = map[string]string{}
-	}
-	return &c
-}
-
-// isTombstone reports a record kept only for its version: a
-// cancel of a schedule never defined, or a deleted one.
-func isTombstone(sch *domain.JobSchedule) bool {
-	return sch.Rule.Type == "" || sch.Metadata[metaDeleted] == "true"
-}
-
-// Revision returns the revision number of a schedule stored by
-// the bridge (1 for the first definition).
-func Revision(sch *domain.JobSchedule) int {
-	n, err := strconv.Atoi(sch.Metadata[metaRevision])
-	if err != nil || n < 1 {
-		return 1
-	}
-	return n
-}
-
-// PreviousRevision returns the ID of the archived revision a
-// schedule replaced, or "".
-func PreviousRevision(sch *domain.JobSchedule) string {
-	return sch.Metadata[metaPrevious]
-}
-
-// TraceID returns the trace id of the change that made the
-// schedule's current revision.
-func TraceID(sch *domain.JobSchedule) string {
-	return sch.Metadata[metaTrace]
-}
-
-func itoa(n int) string { return strconv.Itoa(n) }

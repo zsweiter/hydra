@@ -11,12 +11,12 @@ use (
 	./storage/sqlite
 )
 
-replace github.com/zsweiter/hydra v0.2.0 => ./
+replace github.com/zsweiter/hydra v0.2.5 => ./
 
-replace github.com/zsweiter/hydra/broker/nats v0.2.0 => ./broker/nats
+replace github.com/zsweiter/hydra/broker/nats v0.2.5 => ./broker/nats
 
-replace github.com/zsweiter/hydra/storage/sqlite v0.2.0 => ./storage/sqlite
+replace github.com/zsweiter/hydra/storage/sqlite v0.2.5 => ./storage/sqlite
 
-replace github.com/zsweiter/hydra/storage/redis v0.2.0 => ./storage/redis
+replace github.com/zsweiter/hydra/storage/redis v0.2.5 => ./storage/redis
 
-replace github.com/zsweiter/hydra/storage/postgres v0.2.0 => ./storage/postgres
+replace github.com/zsweiter/hydra/storage/postgres v0.2.5 => ./storage/postgres

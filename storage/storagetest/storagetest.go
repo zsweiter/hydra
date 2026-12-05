@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -29,7 +30,10 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("LoadDueSchedules", func(t *testing.T) { testLoadDue(t, newStore(t)) })
 	t.Run("LoadDueSchedulesAfter", func(t *testing.T) { testLoadDueAfter(t, newStore(t)) })
 	t.Run("LoadDueSchedulesChangedSince", func(t *testing.T) { testLoadDueChangedSince(t, newStore(t)) })
+	t.Run("LoadDueSchedulesMerged", func(t *testing.T) { testLoadDueMerged(t, newStore(t)) })
 	t.Run("LoadSchedules", func(t *testing.T) { testLoadSchedules(t, newStore(t)) })
+	t.Run("LoadSchedulesLight", func(t *testing.T) { testLoadSchedulesLight(t, newStore(t)) })
+	t.Run("DeleteSchedules", func(t *testing.T) { testDeleteSchedules(t, newStore(t)) })
 	t.Run("SaveSchedules", func(t *testing.T) { testSaveSchedules(t, newStore(t)) })
 	t.Run("ClaimOccurrences", func(t *testing.T) { testClaimOccurrences(t, newStore(t)) })
 	t.Run("ClaimOccurrencesConcurrent", func(t *testing.T) { testClaimConcurrent(t, newStore(t)) })
@@ -37,6 +41,8 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("PurgeHistory", func(t *testing.T) { testPurgeHistory(t, newStore(t)) })
 	t.Run("ArchivedIsHistory", func(t *testing.T) { testArchived(t, newStore(t)) })
 	t.Run("Heartbeat", func(t *testing.T) { testHeartbeat(t, newStore(t)) })
+	t.Run("DeadLetterPayload", func(t *testing.T) { testDeadLetterPayload(t, newStore(t)) })
+	t.Run("DeadLetterAgain", func(t *testing.T) { testDeadLetterAgain(t, newStore(t)) })
 }
 
 func ids(schedules []*domain.JobSchedule) []string {
@@ -521,5 +527,264 @@ func testHeartbeat(t *testing.T, s storage.Storage) {
 	live, _ = s.Heartbeat(ctx, "b", 0)
 	if fmt.Sprint(live) != "[a]" {
 		t.Fatalf("live = %v, want b to have left", live)
+	}
+}
+
+// testLoadDueMerged checks the order and limits of window loads
+// over many schedules spread across shards, with ties: a limited
+// load is a prefix of the unlimited one, whatever the filters.
+func testLoadDueMerged(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	base := time.Now().Truncate(time.Millisecond)
+	before := base.Add(30 * time.Millisecond)
+
+	var batch []*domain.JobSchedule
+	for i := range 600 {
+		id := fmt.Sprintf("m%03d", i)
+		sch := domain.NewJobSchedule(id, id, []byte("p"), domain.NewIntervalScheduleRule(time.Minute))
+		sch.Queue = "q"
+		switch {
+		case i == 0:
+			// Unset: due now, first. (A single one: the order
+			// among unset schedules is left to the store.)
+		case i%23 == 0:
+			sch.Status = domain.SchedulePaused
+			fallthrough
+		default:
+			// 37 distinct instants, many schedules each; some
+			// after Before.
+			next := base.Add(time.Duration(i%37) * time.Millisecond)
+			sch.NextRunAt = &next
+		}
+		batch = append(batch, &sch)
+	}
+	if _, err := s.SaveSchedules(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	load := func(q storage.DueQuery) []string {
+		t.Helper()
+		got, err := s.LoadDueSchedules(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids(got)
+	}
+	prefix := func(all []string, n int) []string { return all[:min(n, len(all))] }
+
+	all, err := s.LoadDueSchedules(ctx, storage.DueQuery{Before: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) == 0 {
+		t.Fatal("nothing due")
+	}
+	for i, sch := range all {
+		if sch.Status != domain.ScheduleActive || (sch.NextRunAt != nil && sch.NextRunAt.After(before)) {
+			t.Fatalf("%s is not due: %+v", sch.ID, sch)
+		}
+		if i == 0 {
+			continue
+		}
+		prev := all[i-1]
+		pn, cn := int64(0), int64(0)
+		if prev.NextRunAt != nil {
+			pn = prev.NextRunAt.UnixMilli()
+		}
+		if sch.NextRunAt != nil {
+			cn = sch.NextRunAt.UnixMilli()
+		}
+		if pn > cn || (pn == cn && prev.ID >= sch.ID) {
+			t.Fatalf("due out of order at %d: %s (%d) before %s (%d)", i, prev.ID, pn, sch.ID, cn)
+		}
+	}
+	allIDs := ids(all)
+
+	for _, limit := range []int{1, 7, 64, 333, len(allIDs) + 5} {
+		if got := load(storage.DueQuery{Before: before, Limit: limit}); !slices.Equal(got, prefix(allIDs, limit)) {
+			t.Fatalf("limit %d = %v, want %v", limit, got, prefix(allIDs, limit))
+		}
+	}
+
+	after := base.Add(10 * time.Millisecond)
+	var afterIDs []string
+	for _, sch := range all {
+		if sch.NextRunAt != nil && sch.NextRunAt.After(after) {
+			afterIDs = append(afterIDs, sch.ID)
+		}
+	}
+	for _, limit := range []int{0, 25} {
+		want := afterIDs
+		if limit > 0 {
+			want = prefix(afterIDs, limit)
+		}
+		if got := load(storage.DueQuery{Before: before, After: after, Limit: limit}); !slices.Equal(got, want) {
+			t.Fatalf("after, limit %d = %v, want %v", limit, got, want)
+		}
+	}
+
+	owned := domain.OwnedShards("a", []string{"a", "b", "c"})
+	var ownedIDs []string
+	for _, id := range allIDs {
+		if slices.Contains(owned, domain.ScheduleShard(id)) {
+			ownedIDs = append(ownedIDs, id)
+		}
+	}
+	for _, limit := range []int{0, 40} {
+		want := ownedIDs
+		if limit > 0 {
+			want = prefix(ownedIDs, limit)
+		}
+		if got := load(storage.DueQuery{Before: before, Shards: owned, Limit: limit}); !slices.Equal(got, want) {
+			t.Fatalf("shards, limit %d = %v, want %v", limit, got, want)
+		}
+	}
+}
+
+func testLoadSchedulesLight(t *testing.T, s storage.Storage) {
+	ll, ok := s.(storage.LightScheduleLoader)
+	if !ok {
+		t.Skip("no storage.LightScheduleLoader")
+	}
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	save(t, s, "a", &now, domain.ScheduleActive)
+	b := save(t, s, "b", nil, domain.ScheduleCancelled)
+	b.Rule.Timezone = "Europe/Madrid"
+	b.MaxJobs, b.Priority, b.Version = 7, 3, 42
+	if err := s.SaveSchedule(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+
+	full, err := s.LoadSchedules(ctx, []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	light, err := ll.LoadSchedulesLight(ctx, []string{"b", "missing", "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(full, func(i, j int) bool { return full[i].ID < full[j].ID })
+	sort.Slice(light, func(i, j int) bool { return light[i].ID < light[j].ID })
+	if fmt.Sprint(ids(light)) != "[a b]" {
+		t.Fatalf("light loaded %v, want [a b]", ids(light))
+	}
+	for i := range light {
+		if light[i].Data != nil || light[i].Metadata != nil {
+			t.Fatalf("%s loaded with its payload: %q %v", light[i].ID, light[i].Data, light[i].Metadata)
+		}
+		want := *full[i]
+		want.Data, want.Metadata = nil, nil
+		if !reflect.DeepEqual(*light[i], want) {
+			t.Fatalf("light %s = %+v, want %+v", light[i].ID, *light[i], want)
+		}
+	}
+
+	if got, err := ll.LoadSchedulesLight(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty light load = %v, %v", got, err)
+	}
+}
+
+func testDeleteSchedules(t *testing.T, s storage.Storage) {
+	bd, ok := s.(storage.ScheduleBatchDeleter)
+	if !ok {
+		t.Skip("no storage.ScheduleBatchDeleter")
+	}
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	save(t, s, "a", &now, domain.ScheduleActive)
+	save(t, s, "b", &now, domain.ScheduleActive)
+	save(t, s, "c", nil, domain.ScheduleCancelled)
+	save(t, s, "d", nil, domain.SchedulePaused)
+
+	if err := bd.DeleteSchedules(ctx, []string{"a", "missing", "c", "d"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bd.DeleteSchedules(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := s.LoadSchedules(ctx, []string{"a", "b", "c", "d"})
+	if fmt.Sprint(ids(got)) != "[b]" {
+		t.Fatalf("left %v, want [b]", ids(got))
+	}
+	due, _ := s.LoadDueSchedules(ctx, storage.DueQuery{Before: now.Add(time.Minute)})
+	if fmt.Sprint(ids(due)) != "[b]" {
+		t.Fatalf("due = %v, want [b]", ids(due))
+	}
+	listed, _ := s.ListSchedules(ctx, storage.ScheduleQuery{})
+	if fmt.Sprint(ids(listed)) != "[b]" {
+		t.Fatalf("listed = %v, want [b]", ids(listed))
+	}
+}
+
+// deadLetter claims the job id and fails it for good.
+func deadLetter(t *testing.T, s storage.Storage, id string) {
+	t.Helper()
+	ctx := context.Background()
+	leased, err := s.ClaimJobs(ctx, "dlq", "w", 1, time.Minute)
+	if err != nil || len(leased) != 1 || leased[0].Job.ID != id {
+		t.Fatalf("claimed %v, %v; want %s", leased, err, id)
+	}
+	res, err := s.FailJob(ctx, leased[0].Job, errors.New("boom"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != storage.FailActionDeadLetter {
+		t.Fatalf("action = %v, want dead letter", res.Action)
+	}
+}
+
+func dlqJob(id string) *domain.Job {
+	return &domain.Job{
+		ID: id, Name: "n", Queue: "dlq", Data: []byte(`{"order":42}`), RunAt: time.Now(),
+		MaxAttempts: 1, Backoff: domain.DefaultBackoff(), Metadata: map[string]string{},
+	}
+}
+
+func testDeadLetterPayload(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	if err := s.SaveJob(ctx, dlqJob("j1")); err != nil {
+		t.Fatal(err)
+	}
+	deadLetter(t, s, "j1")
+
+	dls, err := s.ListDLQ(ctx, "dlq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dls) != 1 || dls[0].ID != "j1" || dls[0].Queue != "dlq" {
+		t.Fatalf("dead letters = %+v, want j1", dls)
+	}
+	if string(dls[0].Payload) != `{"order":42}` || dls[0].Error != "boom" || dls[0].Attempts != 1 {
+		t.Fatalf("dead letter = payload %q error %q attempts %d", dls[0].Payload, dls[0].Error, dls[0].Attempts)
+	}
+	if other, _ := s.ListDLQ(ctx, "other"); len(other) != 0 {
+		t.Fatalf("queue filter returned %+v", other)
+	}
+}
+
+func testDeadLetterAgain(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	if err := s.SaveJob(ctx, dlqJob("j1")); err != nil {
+		t.Fatal(err)
+	}
+	deadLetter(t, s, "j1")
+	if err := s.RequeueDLQ(ctx, "j1"); err != nil {
+		t.Fatal(err)
+	}
+	if dls, _ := s.ListDLQ(ctx, ""); len(dls) != 0 {
+		t.Fatalf("dead letters after requeue = %+v, want none", dls)
+	}
+
+	// Requeued, it runs and fails for good again.
+	deadLetter(t, s, "j1")
+
+	dls, err := s.ListDLQ(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dls) != 1 || dls[0].ID != "j1" || string(dls[0].Payload) != `{"order":42}` {
+		t.Fatalf("dead letters = %+v, want j1 once with its payload", dls)
 	}
 }

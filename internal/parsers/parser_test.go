@@ -144,23 +144,3 @@ func TestParseSchedule_CronOutOfRange(t *testing.T) {
 		})
 	}
 }
-
-func BenchmarkParseSchedule_Parse_Cron(b *testing.B) {
-	p := NewScheduleParser()
-	for b.Loop() {
-		_, err := p.Parse(RecurrenceCron, "*/30 * * * *")
-		if err != nil {
-			b.Fatalf("Failed to parse: %v", err)
-		}
-	}
-}
-
-func BenchmarkParseSchedule_Parse_RRule(b *testing.B) {
-	p := NewScheduleParser()
-	for b.Loop() {
-		_, err := p.Parse(RecurrenceRrule, "FREQ=DAILY")
-		if err != nil {
-			b.Fatalf("Failed to parse: %v", err)
-		}
-	}
-}

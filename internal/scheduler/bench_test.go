@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
-	"github.com/zsweiter/hydra/internal/storage/memory"
 	"github.com/zsweiter/hydra/storage"
+	"github.com/zsweiter/hydra/storage/memory"
 )
 
 // BenchmarkHeap measures one pop and push on a heap holding n

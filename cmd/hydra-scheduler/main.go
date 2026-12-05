@@ -1,55 +1,64 @@
-// Command hydra-scheduler is the scheduler of NATS JetStream
-// streams. It exposes no API: it consumes recurrence
-// definitions (CloudEvents in binary mode, see
+// Command hydra-scheduler is the scheduler of a message broker
+// (NATS JetStream for now). It exposes no API: it consumes
+// recurrence definitions (CloudEvents in binary mode, see
 // docs/CONTRACT.md) published under a subject prefix
 // (schedule.notification.billing) and publishes their
 // occurrences, with the same body, on the subject without it
 // (notification.billing). Messages without a recurrence are
-// ignored. An optional internal port serves health checks
+// ignored. An optional internal admin port serves health checks
 // and metrics, and subcommands inspect the store (run
 // "hydra-scheduler help").
 //
 // It stores nothing but the schedules: an occurrence is claimed
-// once JetStream acknowledged it, and published again, with
+// once the broker acknowledged it, and published again, with
 // backoff, until it is.
 //
-// Configuration (environment):
+// Configuration (environment). Settings mean the same on every
+// transport; a transport's own carry its name as prefix:
 //
-//	NATS_URL            nats://localhost:4222
+//	BROKER_URL    <transport>://<server>[,<server>...]; the scheme picks the
+//	                    transport, written once (default: nats://127.0.0.1:4222)
+//	SCHEDULE_SOURCES comma-separated streams (topics) where definitions are
+//	                    published (required)
+//	SCHEDULE_PREFIX  prefix marking a definition: one on <prefix><subject>
+//	                    schedules occurrences on <subject> (default: schedule.)
+//	SCHEDULE_GROUP   consumer group the instances share (default: hydra-scheduler)
+//	SCHEDULE_START_FROM new | all, where a new group starts (default: new)
+//	CONSUMER_WORKERS definitions processed at once, at most, in order per schedule;
+//	                    workers start with the load and stop when idle
+//	                    (default: 16, 2 with sqlite)
+//	CONSUMER_BATCH   definitions stored per write, at most (default: 256)
+//	STORE         sqlite:<path> | redis://<host>:<port>/<db> | redis-cluster://<host>:<port>?addr=<host>:<port>
+//	                    | postgres://<user>:<pass>@<host>/<db>
+//	                    (default: sqlite:hydra.db in the sqlite build, required otherwise);
+//	                    redis URLs take ?prefix=<name> to share a server between deployments
+//	SYNC_INTERVAL how often instances sharing a store resync (default: 5s with redis and postgres, off otherwise)
+//	CATCHUP_BATCH occurrences a catch_up schedule replays per claim (default: 100)
+//	WINDOW        how far ahead schedules are held in memory (default: PT1M)
+//	WINDOW_LIMIT  schedules loaded at most per window (default: 10000)
+//	FIRE_BATCH    due schedules fired together (default: 512)
+//	CLAIM_CONCURRENCY concurrent claim round trips per batch (default: 4)
+//	HISTORY_TTL   delete ended, cancelled and archived schedules older than this;
+//	                    0 keeps them (default: P7D)
+//	SHUTDOWN_TIMEOUT how long definitions and the batch under way may still take
+//	                    once a shutdown starts (default: PT5S)
+//	ADMIN_ADDR    internal admin address for /livez, /readyz, /healthz and /metrics (default: off)
+//	LOG_FORMAT    json | text (default: json)
+//	LOG_LEVEL     debug | info | warn | error (default: info)
+//
+//	NATS (BROKER_URL nats://, tls://, ws:// or wss://):
+//	NATS_SUBJECTS comma-separated subject filters under the prefix, wildcards
+//	                    allowed; each stream is consumed through those in it
+//	                    (default: <prefix>>)
 //	NATS_CREDS          credentials file (JWT + NKey)
 //	NATS_NKEY_SEED      NKey seed file
 //	NATS_USER, NATS_PASSWORD, NATS_TOKEN
 //	NATS_TLS_CA         CA bundle to verify the server
 //	NATS_TLS_CERT, NATS_TLS_KEY  client certificate (mutual TLS)
 //
-//	HYDRA_STREAMS       comma-separated streams holding the definitions (required)
-//	HYDRA_SUBJECT_PREFIX prefix of the definitions' subjects; a definition on
-//	                    <prefix><subject> schedules occurrences on <subject>
-//	                    (default: schedule.)
-//	HYDRA_SUBJECTS      comma-separated subject filters under the prefix, wildcards
-//	                    allowed; each stream is consumed through those in it
-//	                    (default: <prefix>>)
-//	HYDRA_CONSUMER      durable consumer name (default: hydra-scheduler)
-//	HYDRA_DELIVER       new | all, where a new consumer starts (default: new)
-//	HYDRA_CONSUMER_WORKERS definitions processed at once, at most, in order per schedule;
-//	                    workers start with the load and stop when idle
-//	                    (default: 16, 2 with sqlite)
-//	HYDRA_CONSUMER_BATCH   definitions stored per write, at most (default: 256)
-//	HYDRA_STORE         sqlite:<path> | redis://<host>:<port>/<db> | redis-cluster://<host>:<port>?addr=<host>:<port>
-//	                    | postgres://<user>:<pass>@<host>/<db>
-//	                    (default: sqlite:hydra.db in the sqlite build, required otherwise);
-//	                    redis URLs take ?prefix=<name> to share a server between deployments
-//	HYDRA_SYNC_INTERVAL how often instances sharing a store resync (default: 5s with redis and postgres, off otherwise)
-//	HYDRA_CATCHUP_BATCH occurrences a catch_up schedule replays per claim (default: 100)
-//	HYDRA_WINDOW        how far ahead schedules are held in memory (default: PT1M)
-//	HYDRA_WINDOW_LIMIT  schedules loaded at most per window (default: 10000)
-//	HYDRA_FIRE_BATCH    due schedules fired together (default: 512)
-//	HYDRA_CLAIM_CONCURRENCY concurrent claim round trips per batch (default: 4)
-//	HYDRA_HISTORY_TTL   delete ended, cancelled and archived schedules older than this;
-//	                    0 keeps them (default: P7D)
-//	HYDRA_HTTP_ADDR     internal address for /healthz, /readyz and /metrics (default: off)
-//	HYDRA_LOG_FORMAT    json | text (default: json)
-//	HYDRA_LOG_LEVEL     debug | info | warn | error (default: info)
+// Settings renamed since 0.2.3 (HYDRA_STORE, NATS_URL, STREAMS,
+// SUBJECT_PREFIX, CONSUMER, DELIVER, SUBJECTS) still work, with a
+// warning.
 //
 // Durations are ISO 8601 (PT5S, PT1M, P7D), like the contract's.
 //
@@ -73,10 +82,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/zsweiter/hydra/bridge"
-	natsbroker "github.com/zsweiter/hydra/broker/nats"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/scheduling"
 )
@@ -98,6 +104,13 @@ func main() {
 			fmt.Println(version)
 			return
 		}
+		if args[0] == "probe" {
+			if err := probe(ctx, args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		if err := admin(ctx, args, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -117,33 +130,42 @@ func main() {
 
 func run(ctx context.Context, log logger.Logger) error {
 	cfg, err := loadConfig()
+	warnDeprecatedEnv(log)
 	if err != nil {
 		return err
 	}
 
 	setMemoryLimit(log)
-	if len(cfg.streams) == 0 {
-		return errors.New("HYDRA_STREAMS is required")
+	if len(cfg.broker.sources) == 0 {
+		return errors.New("SCHEDULE_SOURCES is required")
 	}
 
+	// Shutdown, on SIGTERM or SIGINT, runs in this order, the
+	// deferred calls last first:
+	//  1. no new definition is taken and no new batch fired;
+	//     those under way finish within SHUTDOWN_TIMEOUT (the
+	//     rest are redelivered, or fired again: at least once);
+	//  2. the instance leaves the cluster, so the others take
+	//     its shards on their next sync;
+	//  3. the broker flushes its acknowledgements and
+	//     disconnects; then the store closes.
 	store, err := openStore(cfg.store)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 
-	nc, err := nats.Connect(env("NATS_URL", nats.DefaultURL), natsOptions(log)...)
+	br, err := cfg.transport.open(ctx, cfg.broker, log)
 	if err != nil {
-		return fmt.Errorf("connect nats: %w", err)
+		return err
 	}
-	defer nc.Drain()
+	defer func() {
+		closing, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer cancel()
+		br.Close(closing)
+	}()
 
-	js, err := jetstream.New(nc)
-	if err != nil {
-		return fmt.Errorf("jetstream: %w", err)
-	}
-
-	b := bridge.New(natsbroker.NewPublisher(js), bridge.WithPrefix(cfg.prefix), bridge.WithLogger(log))
+	b := bridge.New(br.Publisher(), bridge.WithPrefix(cfg.broker.prefix), bridge.WithLogger(log))
 	svc, err := scheduling.New(scheduling.Config{
 		Store:            store,
 		Deliver:          b.Deliver,
@@ -155,6 +177,7 @@ func run(ctx context.Context, log logger.Logger) error {
 		FireBatch:        cfg.fireBatch,
 		ClaimConcurrency: cfg.concurrency,
 		HistoryTTL:       cfg.historyTTL,
+		DrainTimeout:     cfg.shutdownTimeout,
 	})
 	if err != nil {
 		return err
@@ -165,32 +188,42 @@ func run(ctx context.Context, log logger.Logger) error {
 		return fmt.Errorf("start scheduler: %w", err)
 	}
 	defer func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// The batch under way drains from the signal on, so
+		// this waits SHUTDOWN_TIMEOUT at most, plus the leave.
+		stopping, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout+closeTimeout)
 		defer cancel()
-		if err := svc.Stop(shutdown); err != nil {
+		if err := svc.Stop(stopping); err != nil {
 			log.Error(fmt.Errorf("stop scheduler: %w", err))
 		}
 	}()
 
-	health := &natsbroker.Health{}
-	if cfg.httpAddr != "" {
-		ops := &opsServer{nc: nc, store: store, svc: svc, bridge: b, consumer: health}
-		go ops.serve(ctx, cfg.httpAddr, log)
+	if cfg.adminAddr != "" {
+		ops := &opsServer{broker: br, store: store, svc: svc, bridge: b}
+		go ops.serve(ctx, cfg.adminAddr, log)
+	}
+	if cfg.pprofAddr != "" {
+		go servePprof(ctx, cfg.pprofAddr, log)
 	}
 
 	log.Info("hydra-scheduler started", logger.Fields{
-		"version": version, "streams": cfg.streams, "prefix": cfg.prefix, "subjects": cfg.subjects,
+		"version": version, "transport": cfg.transport.name, "sources": cfg.broker.sources,
+		"prefix": cfg.broker.prefix, "group": cfg.broker.group,
 		"sync_interval": cfg.syncInterval.String(), "history_ttl": cfg.historyTTL.String(),
 	})
 
-	return natsbroker.Consume(ctx, js, natsbroker.Config{
-		Streams:    cfg.streams,
-		Subjects:   cfg.subjects,
-		Consumer:   cfg.consumer,
-		DeliverAll: cfg.deliverAll,
-		Workers:    cfg.workers,
-		Batch:      cfg.batch,
-		Health:     health,
-		Logger:     log,
-	}, b)
+	// Store open, broker connected, schedules loaded: ready.
+	if err := sdNotify("READY=1"); err != nil {
+		log.Warn("systemd notify failed", logger.Fields{"error": err.Error()})
+	}
+	stopping := context.AfterFunc(ctx, func() {
+		sdNotify("STOPPING=1")
+		log.Info("shutting down", logger.Fields{"timeout": cfg.shutdownTimeout.String()})
+	})
+	defer stopping()
+
+	return br.Consume(ctx, b)
 }
+
+// closeTimeout bounds each step after the drain: leaving the
+// cluster, and closing the broker.
+const closeTimeout = 2 * time.Second

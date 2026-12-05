@@ -1,20 +1,23 @@
 .PHONY: help fmt lint fix test test-all test-integration bench bench-stores loadtest \
+	fuzz e2e e2e-redis e2e-cluster bench-save bench-compare \
 	scheduler scheduler-binaries scheduler-images clean
 
-MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra-scheduler contract/cetest
+MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra-scheduler contract/cetest examples
 
 # hydra-scheduler build settings. One binary and image per store
 # (redis also covers Valkey and Dragonfly). aarch64 is arm64 in
 # Go and Docker platform names.
-VERSION    ?= 0.2.0
+VERSION    ?= 0.2.5
 IMAGE      ?= hydra-scheduler
 STORES     ?= sqlite redis postgres
 PLATFORMS  ?= linux/amd64,linux/arm64
 BIN        := bin
 DOCKERFILE := cmd/hydra-scheduler/Dockerfile
-TAGS       := timetzdata netgo osusergo
+# EXTRA_TAGS adds build tags, e.g. pprof for the profiler.
+EXTRA_TAGS ?=
+TAGS       := timetzdata netgo osusergo $(EXTRA_TAGS)
 LDFLAGS    := -s -w -X main.version=$(VERSION)
-BUILDX     := docker buildx build -f $(DOCKERFILE) --build-arg VERSION=$(VERSION)
+BUILDX     := docker buildx build -f $(DOCKERFILE) --build-arg VERSION=$(VERSION) --build-arg EXTRA_TAGS="$(EXTRA_TAGS)"
 
 help:
 	@echo "make scheduler            one binary per store for this machine: $(BIN)/hydra-scheduler-<store>"
@@ -25,6 +28,9 @@ help:
 	@echo "make test | test-all | test-integration | bench | fmt | lint | fix | clean"
 	@echo "make bench-stores         storage benchmarks on SQLite, Valkey, Dragonfly and PostgreSQL (Docker)"
 	@echo "make loadtest             fire a peak of LOADTEST schedules due at once (default 1000000)"
+	@echo "make fuzz                 run every fuzz target for FUZZTIME (default 30s) each"
+	@echo "make e2e                  hydra-scheduler end to end on NATS + SQLite (Docker); e2e-redis, e2e-cluster"
+	@echo "make bench-save           save benchmarks to bench/baseline.txt; bench-compare diffs against it"
 
 fmt:
 	gofmt -w .
@@ -100,6 +106,42 @@ bench-stores:
 LOADTEST ?= 1000000
 loadtest:
 	HYDRA_LOADTEST=$(LOADTEST) go test -run '^$$' -bench 'Fire|Heap|WindowMemory' -benchtime 1x -timeout 30m ./internal/scheduler/
+
+# Fuzz targets: definitions from the wire (contract, bridge),
+# rules (parsers), stored header templates and shards. Their
+# seed corpora also run with go test.
+FUZZTIME ?= 30s
+FUZZ_TARGETS := contract:FuzzParseDuration contract:FuzzParseDurationExact contract:FuzzFormatDuration \
+	contract:FuzzParseDefinition contract:FuzzParseOccurrence bridge:FuzzDecodeTemplate \
+	bridge:FuzzTemplateRoundTrip bridge:FuzzHandle internal/parsers:FuzzCron internal/parsers:FuzzRRule \
+	domain:FuzzShard
+fuzz:
+	@for t in $(FUZZ_TARGETS); do \
+		pkg=$$(echo $$t | cut -d: -f1); name=$$(echo $$t | cut -d: -f2); echo "== $$pkg $$name"; \
+		go test ./$$pkg -run '^$$' -fuzz "^$$name\$$" -fuzztime $(FUZZTIME) || exit 1; \
+	done
+
+# hydra-scheduler end to end on NATS (Docker): a peak of PEAK
+# reminders due at once, interval loops and cancels; fails on
+# any occurrence lost, duplicated or wrong (scripts/e2e.sh).
+e2e:
+	scripts/e2e.sh
+e2e-redis:
+	E2E_STORE=redis scripts/e2e.sh
+# Three instances on Valkey, one killed when the peak is due.
+e2e-cluster:
+	E2E_STORE=redis E2E_INSTANCES=3 E2E_KILL=1 scripts/e2e.sh
+
+# Benchmarks of the engine, compared with benchstat.
+BENCH_PKGS  := ./internal/... ./bridge/ ./contract/
+BENCH_COUNT ?= 6
+BENCHSTAT   := go run golang.org/x/perf/cmd/benchstat@latest
+bench-save:
+	@mkdir -p bench
+	go test -run '^$$' -bench . -benchmem -count $(BENCH_COUNT) $(BENCH_PKGS) | tee bench/baseline.txt
+bench-compare:
+	go test -run '^$$' -bench . -benchmem -count $(BENCH_COUNT) $(BENCH_PKGS) | tee bench/current.txt
+	$(BENCHSTAT) bench/baseline.txt bench/current.txt
 
 # Native builds with the host toolchain, static like the image
 # so they run on any Linux of the same architecture. Only the

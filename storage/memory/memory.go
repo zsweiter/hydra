@@ -1,3 +1,7 @@
+// Package memory is a storage.Storage kept in process memory:
+// the queue's default when no store is given, and a store for
+// tests. It is not shared between processes and loses
+// everything on exit.
 package memory
 
 import (
@@ -214,14 +218,7 @@ func (s *Storage) FailJob(_ context.Context, job *domain.Job, failErr error) (st
 
 	delete(s.leases, job.ID)
 
-	job.Attempts++
-	job.UpdatedAt = time.Now().UTC()
-
-	if job.IsRetryable() {
-		delay := job.Backoff.NextDelay(job.Attempts)
-		nextRun := time.Now().Add(delay)
-		job.RunAt = nextRun
-		job.Status = domain.StatusPending
+	if nextRun, retry := job.Fail(time.Now().UTC()); retry {
 		s.insertScheduled(job)
 		return storage.FailResult{
 			Action:    storage.FailActionRetry,
@@ -229,7 +226,6 @@ func (s *Storage) FailJob(_ context.Context, job *domain.Job, failErr error) (st
 		}, nil
 	}
 
-	job.Status = domain.StatusDeadLetter
 	s.dlq = append(s.dlq, storage.DeadLetter{
 		ID:       job.ID,
 		Queue:    job.Queue,
@@ -327,13 +323,21 @@ func (s *Storage) LoadDueSchedules(_ context.Context, q storage.DueQuery) ([]*do
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	var shards *[domain.ShardCount]bool
+	if q.Shards != nil {
+		shards = new([domain.ShardCount]bool)
+		for _, sh := range q.Shards {
+			shards[sh] = true
+		}
+	}
+
 	var result []*domain.JobSchedule
 	for _, sch := range s.schedules {
 		if sch.Status != domain.ScheduleActive ||
 			(sch.NextRunAt != nil && sch.NextRunAt.After(q.Before)) ||
 			(!q.After.IsZero() && (sch.NextRunAt == nil || !sch.NextRunAt.After(q.After))) ||
 			(!q.ChangedSince.IsZero() && !sch.UpdatedAt.After(q.ChangedSince)) ||
-			(q.Shards != nil && !slices.Contains(q.Shards, domain.ScheduleShard(sch.ID))) {
+			(shards != nil && !shards[domain.ScheduleShard(sch.ID)]) {
 			continue
 		}
 		copy := *sch
@@ -367,6 +371,34 @@ func (s *Storage) LoadSchedules(_ context.Context, ids []string) ([]*domain.JobS
 		}
 	}
 	return result, nil
+}
+
+// LoadSchedulesLight is LoadSchedules without Data and
+// Metadata (see storage.LightScheduleLoader).
+func (s *Storage) LoadSchedulesLight(_ context.Context, ids []string) ([]*domain.JobSchedule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]*domain.JobSchedule, 0, len(ids))
+	for _, id := range ids {
+		if sch, ok := s.schedules[id]; ok {
+			copy := *sch
+			copy.Data, copy.Metadata = nil, nil
+			result = append(result, &copy)
+		}
+	}
+	return result, nil
+}
+
+// DeleteSchedules removes schedules permanently (see
+// storage.ScheduleBatchDeleter).
+func (s *Storage) DeleteSchedules(_ context.Context, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		delete(s.schedules, id)
+	}
+	return nil
 }
 
 func (s *Storage) PurgeHistory(_ context.Context, before time.Time, limit int) (int, error) {

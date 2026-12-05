@@ -1,3 +1,9 @@
+// Package errors marks errors as retryable or not.
+//
+// Deprecated: nothing in hydra reads these marks: a failed job is
+// retried until it has used MaxAttempts, whatever its error. To
+// stop retrying, give the job fewer attempts. This package will
+// be removed in 0.3.0.
 package errors
 
 import (

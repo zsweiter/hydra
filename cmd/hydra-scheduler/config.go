@@ -7,80 +7,89 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/nats-io/nats.go"
 	"github.com/zsweiter/hydra/contract"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
 )
 
 type config struct {
-	streams      []string
-	prefix       string
-	subjects     []string
-	consumer     string
-	deliverAll   bool
-	workers      int
-	batch        int
-	store        string
-	syncInterval time.Duration
-	httpAddr     string
-	catchUpBatch int
-	window       time.Duration
-	windowLimit  int
-	fireBatch    int
-	concurrency  int
-	historyTTL   time.Duration
+	transport       *transport
+	broker          brokerConfig
+	store           string
+	syncInterval    time.Duration
+	adminAddr       string
+	catchUpBatch    int
+	window          time.Duration
+	windowLimit     int
+	fireBatch       int
+	concurrency     int
+	historyTTL      time.Duration
+	shutdownTimeout time.Duration
+	pprofAddr       string
 }
+
+// defaultBrokerURL is the BROKER_URL used when unset.
+const defaultBrokerURL = "nats://127.0.0.1:4222"
 
 func loadConfig() (config, error) {
 	cfg := config{
-		streams:    splitList(os.Getenv("HYDRA_STREAMS")),
-		prefix:     env("HYDRA_SUBJECT_PREFIX", contract.DefinitionPrefix),
-		subjects:   splitList(os.Getenv("HYDRA_SUBJECTS")),
-		consumer:   os.Getenv("HYDRA_CONSUMER"),
-		deliverAll: env("HYDRA_DELIVER", "new") == "all",
-		store:      env("HYDRA_STORE", defaultStore),
-		httpAddr:   os.Getenv("HYDRA_HTTP_ADDR"),
+		broker: brokerConfig{
+			sources: splitList(getenv("SCHEDULE_SOURCES")),
+			prefix:  env("SCHEDULE_PREFIX", contract.DefinitionPrefix),
+			group:   env("SCHEDULE_GROUP", "hydra-scheduler"),
+		},
+		store:     env("STORE", defaultStore),
+		adminAddr: getenv("ADMIN_ADDR"),
+		pprofAddr: getenv("PPROF_ADDR"),
 	}
 
-	// Definitions are consumed under the prefix only, so the
-	// scheduler never reads back its own occurrences.
-	if !strings.HasSuffix(cfg.prefix, ".") || strings.ContainsAny(cfg.prefix, "*> \t") || strings.HasPrefix(cfg.prefix, ".") {
-		return cfg, fmt.Errorf("HYDRA_SUBJECT_PREFIX must be literal subject tokens ending in a dot (e.g. schedule.), got %q", cfg.prefix)
+	rawURL := env("BROKER_URL", defaultBrokerURL)
+	// NATS_URL, its legacy name, could leave the scheme out.
+	if _, legacy := deprecatedEnv["NATS_URL"]; legacy && !strings.Contains(rawURL, "://") {
+		rawURL = "nats://" + rawURL
 	}
-	if len(cfg.subjects) == 0 {
-		cfg.subjects = []string{cfg.prefix + ">"}
+	var err error
+	if cfg.transport, cfg.broker.urls, err = parseBrokerURL(rawURL); err != nil {
+		return cfg, err
 	}
-	for _, s := range cfg.subjects {
-		if !strings.HasPrefix(s, cfg.prefix) {
-			return cfg, fmt.Errorf("HYDRA_SUBJECTS: %s is outside HYDRA_SUBJECT_PREFIX %s", s, cfg.prefix)
-		}
+
+	if p := cfg.broker.prefix; strings.ContainsFunc(p, unicode.IsSpace) {
+		return cfg, fmt.Errorf("SCHEDULE_PREFIX must not contain spaces, got %q", p)
+	}
+
+	switch from := env("SCHEDULE_START_FROM", "new"); from {
+	case "new", "all":
+		cfg.broker.fromStart = from == "all"
+	default:
+		return cfg, fmt.Errorf("SCHEDULE_START_FROM must be new or all, got %q", from)
 	}
 
 	if cfg.store == "" {
-		return cfg, fmt.Errorf("HYDRA_STORE is required; this build supports: %s", supportedStores())
+		return cfg, fmt.Errorf("STORE is required; this build supports: %s", supportedStores())
 	}
 
 	// Stores shared by several instances resync by default.
 	// SQLite has a single writer, so more than two workers only
 	// queue for it.
-	defaultSync, defaultWorkers := "0", "2"
+	// A single writer gains nothing from concurrent claims:
+	// each would only queue and pay its own commit.
+	defaultSync, defaultWorkers, defaultConcurrency := "0", "2", "1"
 	if d := findDriver(cfg.store); d != nil && d.shared {
-		defaultSync, defaultWorkers = "PT5S", "16"
+		defaultSync, defaultWorkers, defaultConcurrency = "PT5S", "16", "4"
 	}
 
-	var err error
 	ints := []struct {
 		name, fallback string
 		dst            *int
 	}{
-		{"HYDRA_CONSUMER_WORKERS", defaultWorkers, &cfg.workers},
-		{"HYDRA_CONSUMER_BATCH", "256", &cfg.batch},
-		{"HYDRA_CATCHUP_BATCH", "100", &cfg.catchUpBatch},
-		{"HYDRA_WINDOW_LIMIT", "10000", &cfg.windowLimit},
-		{"HYDRA_FIRE_BATCH", "512", &cfg.fireBatch},
-		{"HYDRA_CLAIM_CONCURRENCY", "4", &cfg.concurrency},
+		{"CONSUMER_WORKERS", defaultWorkers, &cfg.broker.workers},
+		{"CONSUMER_BATCH", "256", &cfg.broker.batch},
+		{"CATCHUP_BATCH", "100", &cfg.catchUpBatch},
+		{"WINDOW_LIMIT", "10000", &cfg.windowLimit},
+		{"FIRE_BATCH", "512", &cfg.fireBatch},
+		{"CLAIM_CONCURRENCY", defaultConcurrency, &cfg.concurrency},
 	}
 	for _, v := range ints {
 		if *v.dst, err = strconv.Atoi(env(v.name, v.fallback)); err != nil || *v.dst <= 0 {
@@ -93,9 +102,10 @@ func loadConfig() (config, error) {
 		dst            *time.Duration
 		positive       bool
 	}{
-		{"HYDRA_SYNC_INTERVAL", defaultSync, &cfg.syncInterval, false},
-		{"HYDRA_WINDOW", "PT1M", &cfg.window, true},
-		{"HYDRA_HISTORY_TTL", "P7D", &cfg.historyTTL, false},
+		{"SYNC_INTERVAL", defaultSync, &cfg.syncInterval, false},
+		{"WINDOW", "PT1M", &cfg.window, true},
+		{"HISTORY_TTL", "P7D", &cfg.historyTTL, false},
+		{"SHUTDOWN_TIMEOUT", "PT5S", &cfg.shutdownTimeout, true},
 	}
 	for _, v := range durations {
 		d, err := parseDuration(env(v.name, v.fallback))
@@ -104,6 +114,7 @@ func loadConfig() (config, error) {
 		}
 		*v.dst = d
 	}
+	cfg.broker.drain = cfg.shutdownTimeout
 
 	return cfg, nil
 }
@@ -120,85 +131,29 @@ func parseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-// newLogger builds the process logger from HYDRA_LOG_FORMAT
-// (json, the default, or text) and HYDRA_LOG_LEVEL.
+// newLogger builds the process logger from LOG_FORMAT
+// (json, the default, or text) and LOG_LEVEL.
 func newLogger() (logger.Logger, error) {
 	var level slog.Level
-	if err := level.UnmarshalText([]byte(env("HYDRA_LOG_LEVEL", "info"))); err != nil {
-		return nil, fmt.Errorf("HYDRA_LOG_LEVEL: %w", err)
+	if err := level.UnmarshalText([]byte(env("LOG_LEVEL", "info"))); err != nil {
+		return nil, fmt.Errorf("LOG_LEVEL: %w", err)
 	}
 	opts := &slog.HandlerOptions{Level: level}
 
 	var handler slog.Handler
-	switch format := env("HYDRA_LOG_FORMAT", "json"); format {
+	switch format := env("LOG_FORMAT", "json"); format {
 	case "json":
 		handler = slog.NewJSONHandler(os.Stdout, opts)
 	case "text":
 		handler = slog.NewTextHandler(os.Stdout, opts)
 	default:
-		return nil, fmt.Errorf("HYDRA_LOG_FORMAT must be json or text, got %q", format)
+		return nil, fmt.Errorf("LOG_FORMAT must be json or text, got %q", format)
 	}
 
 	return logger.NewSlog(slog.New(handler)), nil
 }
 
-// natsOptions builds connection options from the environment.
-// Credentials and TLS files are read by the NATS client.
-func natsOptions(log logger.Logger) []nats.Option {
-	log = log.With(logger.Fields{"component": "nats"})
-	opts := []nats.Option{
-		nats.Name("hydra-scheduler"),
-		nats.MaxReconnects(-1),
-		nats.RetryOnFailedConnect(true),
-		// While disconnected nothing is consumed or published;
-		// occurrences due meanwhile are retried, not lost.
-		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			fields := logger.Fields{}
-			if err != nil {
-				fields["error"] = err.Error()
-			}
-			log.Warn("disconnected", fields)
-		}),
-		nats.ReconnectHandler(func(nc *nats.Conn) {
-			log.Info("reconnected", logger.Fields{"url": nc.ConnectedUrlRedacted()})
-		}),
-		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
-			fields := logger.Fields{}
-			if sub != nil {
-				fields["subject"] = sub.Subject
-			}
-			log.Error(err, fields)
-		}),
-	}
-
-	if creds := os.Getenv("NATS_CREDS"); creds != "" {
-		opts = append(opts, nats.UserCredentials(creds))
-	}
-	if seed := os.Getenv("NATS_NKEY_SEED"); seed != "" {
-		if opt, err := nats.NkeyOptionFromSeed(seed); err == nil {
-			opts = append(opts, opt)
-		} else {
-			// Surfaced by Connect through an always-failing option.
-			opts = append(opts, func(*nats.Options) error { return fmt.Errorf("NATS_NKEY_SEED: %w", err) })
-		}
-	}
-	if user := os.Getenv("NATS_USER"); user != "" {
-		opts = append(opts, nats.UserInfo(user, os.Getenv("NATS_PASSWORD")))
-	}
-	if token := os.Getenv("NATS_TOKEN"); token != "" {
-		opts = append(opts, nats.Token(token))
-	}
-	if ca := os.Getenv("NATS_TLS_CA"); ca != "" {
-		opts = append(opts, nats.RootCAs(ca))
-	}
-	if cert, key := os.Getenv("NATS_TLS_CERT"), os.Getenv("NATS_TLS_KEY"); cert != "" || key != "" {
-		opts = append(opts, nats.ClientCert(cert, key))
-	}
-
-	return opts
-}
-
-// storeDriver opens one kind of HYDRA_STORE. Each store is
+// storeDriver opens one kind of STORE. Each store is
 // compiled in through its build tag (store_*.go), so a binary
 // built for one store carries none of the others' code.
 type storeDriver struct {
@@ -211,7 +166,7 @@ type storeDriver struct {
 
 var drivers []storeDriver
 
-// defaultStore is the HYDRA_STORE used when unset; only the
+// defaultStore is the STORE used when unset; only the
 // SQLite build has one.
 var defaultStore string
 
@@ -241,7 +196,7 @@ func supportedStores() string {
 func openStore(dsn string) (storage.ScheduleStore, error) {
 	d := findDriver(dsn)
 	if d == nil {
-		return nil, fmt.Errorf("unsupported HYDRA_STORE %q; this build supports: %s", dsn, supportedStores())
+		return nil, fmt.Errorf("unsupported STORE %q; this build supports: %s", dsn, supportedStores())
 	}
 
 	s, err := d.open(dsn)
@@ -253,11 +208,70 @@ func openStore(dsn string) (storage.ScheduleStore, error) {
 }
 
 func env(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
+	if v := getenv(key); v != "" {
 		return v
 	}
 
 	return fallback
+}
+
+// legacyPrefix is the prefix every setting had up to 0.2.3.
+const legacyPrefix = "HYDRA_"
+
+// renamedEnv maps a renamed setting to its legacy names, newest
+// first. A setting not listed was only legacyPrefix + its name.
+var renamedEnv = map[string][]string{
+	"ADMIN_ADDR":          {"HYDRA_HTTP_ADDR"},
+	"BROKER_URL":          {"NATS_URL"},
+	"SCHEDULE_SOURCES":    {"STREAMS", "HYDRA_STREAMS"},
+	"SCHEDULE_PREFIX":     {"SUBJECT_PREFIX", "HYDRA_SUBJECT_PREFIX"},
+	"SCHEDULE_GROUP":      {"CONSUMER", "HYDRA_CONSUMER"},
+	"SCHEDULE_START_FROM": {"DELIVER", "HYDRA_DELIVER"},
+	"NATS_SUBJECTS":       {"SUBJECTS", "HYDRA_SUBJECTS"},
+}
+
+// deprecatedEnv maps the legacy names found set to their
+// replacement, and ignoredEnv the ones set to another value
+// beside their replacement (the image sets ADMIN_ADDR, so a
+// HYDRA_HTTP_ADDR override from 0.2.3 lands here). Both are
+// logged once the logger exists (see warnDeprecatedEnv).
+var (
+	deprecatedEnv = map[string]string{}
+	ignoredEnv    = map[string]string{}
+)
+
+// getenv reads a setting. A deployment still using a legacy
+// name (HYDRA_STORE for STORE, STREAMS for SCHEDULE_SOURCES)
+// keeps working, with a warning; the new name wins when both
+// are set, and the first legacy name listed over the others.
+func getenv(key string) string {
+	v := os.Getenv(key)
+	legacy, renamed := renamedEnv[key]
+	if !renamed {
+		legacy = []string{legacyPrefix + key}
+	}
+	for _, old := range legacy {
+		ov := os.Getenv(old)
+		switch {
+		case ov == "":
+		case v == "":
+			deprecatedEnv[old] = key
+			v = ov
+		case ov != v:
+			ignoredEnv[old] = key
+		}
+	}
+	return v
+}
+
+// warnDeprecatedEnv logs the legacy names in use or ignored.
+func warnDeprecatedEnv(log logger.Logger) {
+	for old, key := range deprecatedEnv {
+		log.Warn("deprecated setting: use the new name", logger.Fields{"set": old, "use": key})
+	}
+	for old, key := range ignoredEnv {
+		log.Warn("legacy setting ignored: the new name is set", logger.Fields{"ignored": old, "value_from": key})
+	}
 }
 
 func splitList(s string) []string {

@@ -5,11 +5,11 @@ go 1.27.3
 require (
 	github.com/nats-io/nats.go v1.54.0
 	github.com/redis/go-redis/v9 v9.7.1
-	github.com/zsweiter/hydra v0.2.0
-	github.com/zsweiter/hydra/broker/nats v0.2.0
-	github.com/zsweiter/hydra/storage/postgres v0.2.0
-	github.com/zsweiter/hydra/storage/redis v0.2.0
-	github.com/zsweiter/hydra/storage/sqlite v0.2.0
+	github.com/zsweiter/hydra v0.2.5
+	github.com/zsweiter/hydra/broker/nats v0.2.5
+	github.com/zsweiter/hydra/storage/postgres v0.2.5
+	github.com/zsweiter/hydra/storage/redis v0.2.5
+	github.com/zsweiter/hydra/storage/sqlite v0.2.5
 )
 
 require (

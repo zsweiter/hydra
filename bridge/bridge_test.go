@@ -11,8 +11,8 @@ import (
 
 	"github.com/zsweiter/hydra/contract"
 	"github.com/zsweiter/hydra/domain"
-	"github.com/zsweiter/hydra/internal/storage/memory"
 	"github.com/zsweiter/hydra/scheduling"
+	"github.com/zsweiter/hydra/storage/memory"
 )
 
 type fakePublisher struct {

@@ -12,7 +12,7 @@ without them are not definitions: hydra ignores them.
 ## Subjects
 
 A definition is published on the subject of its occurrences under a prefix,
-`schedule.` by default (`HYDRA_SUBJECT_PREFIX`):
+`schedule.` by default (`SCHEDULE_PREFIX`):
 
 | Definition on                                                        | Occurrences on         |
 | -------------------------------------------------------------------- | ---------------------- |
@@ -92,6 +92,21 @@ Any other header (the application's own) is kept and republished too.
 
 **Durations** are ISO 8601 with an optional sign: `PT30S`, `PT1H30M`, `P1DT12H`,
 `P2W`, `-PT5M`, `PT0.5S`. Years and months are rejected: their length varies.
+They are read exactly, to the nanosecond, and must fit in about ±292 years;
+longer ones are rejected instead of wrapping around.
+
+**Rules that never match are rejected** (the definition is discarded), because
+finding out that a rule has no next occurrence would mean searching until the
+year 9999:
+
+- RRULE `BYSETPOS` beyond what one period can hold (`FREQ=DAILY;BYSETPOS=2`
+  with a single time a day);
+- dates that do not exist (`BYMONTH=2;BYMONTHDAY=30`);
+- an `INTERVAL` that never lands on the requested `BYDAY`, `BYHOUR`,
+  `BYMINUTE`, `BYSECOND` or `BYMONTH`, counted from the start
+  (`FREQ=HOURLY;INTERVAL=6;BYHOUR=9` starting at 10:00);
+- RRULE `COUNT` above 100,000: use `recurrencecount`, which costs nothing;
+- a cron `TZ=`/`CRON_TZ=` prefix without a zone or without a schedule.
 
 A `recurrence*` attribute not listed here is an error, so a typo
 (`recurrencerul`) is reported instead of silently ignored.

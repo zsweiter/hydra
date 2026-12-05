@@ -305,3 +305,53 @@ func SaveOne(ctx context.Context, s ScheduleStore, schedule *domain.JobSchedule)
 
 	return errs[0]
 }
+
+// LightScheduleLoader is implemented by stores that can load
+// schedules by ID without their Data and Metadata, as
+// LoadDueSchedules does, in one round trip. Missing IDs are
+// left out.
+//
+// The scheduler keeps the payload of recently fired schedule
+// revisions in memory (keyed by ID, UpdatedAt and Version) and
+// uses it to check a due schedule against storage without
+// reading and decoding its payload again. Stores that do not
+// implement it are always read in full with LoadSchedules.
+type LightScheduleLoader interface {
+	LoadSchedulesLight(ctx context.Context, ids []string) ([]*domain.JobSchedule, error)
+}
+
+// ScheduleBatchDeleter is implemented by stores that can
+// delete several schedules in one round trip. Missing IDs are
+// ignored. Callers fall back to DeleteSchedule per ID.
+type ScheduleBatchDeleter interface {
+	DeleteSchedules(ctx context.Context, ids []string) error
+}
+
+// DeleteSchedules deletes schedules in one round trip when s
+// supports it, or one by one.
+func DeleteSchedules(ctx context.Context, store ScheduleStore, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	if bd, ok := store.(ScheduleBatchDeleter); ok {
+		return bd.DeleteSchedules(ctx, ids)
+	}
+
+	for _, id := range ids {
+		if err := store.DeleteSchedule(ctx, id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ClaimConcurrencyLimiter is implemented by stores that gain
+// nothing from concurrent ClaimOccurrences calls, e.g. a single
+// writer such as SQLite: concurrent claims only queue for it,
+// and each pays its own commit. The scheduler splits a batch's
+// claims over at most this many round trips.
+type ClaimConcurrencyLimiter interface {
+	MaxClaimConcurrency() int
+}

@@ -4,40 +4,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/zsweiter/hydra/bridge"
-	natsbroker "github.com/zsweiter/hydra/broker/nats"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/scheduling"
 	"github.com/zsweiter/hydra/storage"
 )
 
 // opsServer exposes health and Prometheus metrics on an
-// internal port. It is off unless HYDRA_HTTP_ADDR is set and
+// internal admin port. It is off unless ADMIN_ADDR is set and
 // accepts no input: it is for probes and scraping, not an API.
 //
 // Broker-side figures (consumer lag, redeliveries, stream
-// rates) come from NATS monitoring and prometheus-nats-exporter;
-// these metrics cover what only hydra knows.
+// rates) come from the broker's own monitoring (for NATS,
+// prometheus-nats-exporter); these metrics cover what only
+// hydra knows.
 type opsServer struct {
-	nc       *nats.Conn
-	store    storage.ScheduleStore
-	svc      *scheduling.Service
-	bridge   *bridge.Bridge
-	consumer *natsbroker.Health
+	broker broker
+	store  storage.ScheduleStore
+	svc    *scheduling.Service
+	bridge *bridge.Bridge
 }
 
 func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	// Three probes, from least to most demanding (see probe.go):
+	// alive, able to work, and working.
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", o.ready)
+	mux.HandleFunc("GET /healthz", o.healthy)
 	mux.HandleFunc("GET /metrics", o.metrics)
 
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -57,23 +59,40 @@ func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
 // ready reports whether the broker connection is up, every
 // stream is being consumed and the store answers.
 func (o *opsServer) ready(w http.ResponseWriter, r *http.Request) {
-	if !o.nc.IsConnected() {
-		http.Error(w, "nats: "+o.nc.Status().String(), http.StatusServiceUnavailable)
+	if msg := o.notReady(r.Context()); msg != "" {
+		http.Error(w, msg, http.StatusServiceUnavailable)
 		return
 	}
-	if down := o.consumer.Down(); len(down) > 0 {
-		http.Error(w, "not consuming: "+strings.Join(down, ","), http.StatusServiceUnavailable)
+	fmt.Fprintln(w, "ok")
+}
+
+// healthy reports whether it is ready and its occurrences go
+// out: no schedule has failed delivery stallAfter times in a
+// row (hydra_schedules_stalled).
+func (o *opsServer) healthy(w http.ResponseWriter, r *http.Request) {
+	if msg := o.notReady(r.Context()); msg != "" {
+		http.Error(w, msg, http.StatusServiceUnavailable)
 		return
+	}
+	if n := o.svc.Stats().Stalled; n > 0 {
+		http.Error(w, fmt.Sprintf("delivery failing: %d schedules stalled", n), http.StatusServiceUnavailable)
+		return
+	}
+	fmt.Fprintln(w, "ok")
+}
+
+// notReady returns why the scheduler cannot work, or "".
+func (o *opsServer) notReady(ctx context.Context) string {
+	if msg := o.broker.NotReady(); msg != "" {
+		return msg
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if _, err := o.store.LoadSchedules(ctx, []string{"readyz"}); err != nil {
-		http.Error(w, "store: "+err.Error(), http.StatusServiceUnavailable)
-		return
+		return "store: " + err.Error()
 	}
-
-	fmt.Fprintln(w, "ok")
+	return ""
 }
 
 func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
@@ -81,12 +100,8 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	m := o.bridge.Metrics()
 	st := o.svc.Stats()
 
-	counter := func(name, help string, v int64) {
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
-	}
-	gauge := func(name, help string, v float64) {
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, v)
-	}
+	counter := func(name, help string, v int64) { writeCounter(&b, name, help, v) }
+	gauge := func(name, help string, v float64) { writeGauge(&b, name, help, v) }
 
 	counter("hydra_messages_ignored_total", "Messages without recurrence attributes, ignored.", m.MessagesIgnored.Load())
 	// One metric with a result label: their sum is every
@@ -121,22 +136,14 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	gauge("hydra_schedules_loaded", "Schedules held in memory (due within the window).", float64(st.Loaded))
 	gauge("hydra_catchup_backlog", "Catch-up schedules still replaying missed occurrences.", float64(st.Backlog))
 	gauge("hydra_shards_owned", "Schedule shards owned by this instance.", float64(st.Shards))
-	counter("hydra_history_purged_total", "Ended, cancelled and archived schedules deleted after HYDRA_HISTORY_TTL.", st.Purged)
+	counter("hydra_history_purged_total", "Ended, cancelled and archived schedules deleted after HISTORY_TTL.", st.Purged)
 
 	fmt.Fprintf(&b, "# HELP hydra_store_errors_total Failed store operations, retried: definitions not stored (consumer) or schedules not loaded, claimed or synced (scheduler).\n"+
 		"# TYPE hydra_store_errors_total counter\n"+
 		"hydra_store_errors_total{component=\"consumer\"} %d\nhydra_store_errors_total{component=\"scheduler\"} %d\n",
 		m.StoreErrors.Load(), st.StoreErrors)
 
-	connected := 0.0
-	if o.nc.IsConnected() {
-		connected = 1
-	}
-	gauge("hydra_nats_connected", "Whether the NATS connection is up.", connected)
-	counter("hydra_nats_reconnects_total", "Times the NATS connection was re-established.", int64(o.nc.Stats().Reconnects))
-	gauge("hydra_streams_down", "Streams not being consumed: not created yet, or whose consumer is being recreated.", float64(len(o.consumer.Down())))
-	gauge("hydra_consumer_workers", "Consumer workers running: they start with the load and stop when idle.", float64(o.consumer.Workers()))
-	counter("hydra_consumer_restarts_total", "Consumers created again after being lost (deleted, or their stream recreated).", o.consumer.Restarts())
+	o.broker.WriteMetrics(&b)
 
 	fmt.Fprintf(&b, "# HELP hydra_build_info The running version.\n# TYPE hydra_build_info gauge\nhydra_build_info{version=%q} 1\n", version)
 
@@ -144,12 +151,24 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprint(w, b.String())
 }
 
+// writeCounter and writeGauge write one metric in the
+// Prometheus text format.
+func writeCounter(w io.Writer, name, help string, v int64) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+}
+
+func writeGauge(w io.Writer, name, help string, v float64) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, v)
+}
+
 // histogram writes h in the Prometheus text format.
 func histogram(b *strings.Builder, name, help string, h *bridge.Histogram) {
 	buckets, count, sum := h.Snapshot()
 	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+
 	for i, le := range bridge.DelayBuckets {
 		fmt.Fprintf(b, "%s_bucket{le=\"%g\"} %d\n", name, le.Seconds(), buckets[i])
 	}
+
 	fmt.Fprintf(b, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %g\n%s_count %d\n", name, count, name, sum.Seconds(), name, count)
 }

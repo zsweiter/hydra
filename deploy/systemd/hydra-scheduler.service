@@ -1,0 +1,78 @@
+# hydra-scheduler as a systemd service.
+#
+#   install -m 0755 hydra-scheduler-sqlite /usr/local/bin/hydra-scheduler
+#   install -m 0644 hydra-scheduler.service /etc/systemd/system/
+#   install -m 0640 hydra-scheduler.env /etc/hydra-scheduler.env   # then edit it
+#   systemctl daemon-reload && systemctl enable --now hydra-scheduler
+#   journalctl -u hydra-scheduler -f
+#
+# Several instances on one host (one per store or stream set):
+# copy this unit as hydra-scheduler@.service and use
+# EnvironmentFile=/etc/hydra-scheduler-%i.env.
+
+[Unit]
+Description=hydra-scheduler: recurring CloudEvents for NATS JetStream
+Documentation=https://github.com/zsweiter/hydra
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# READY=1 once the store is open, NATS connected and the
+# schedules loaded; STOPPING=1 on shutdown.
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/hydra-scheduler
+EnvironmentFile=/etc/hydra-scheduler.env
+
+# SQLite lands in /var/lib/hydra-scheduler/hydra.db (the
+# binary reads STATE_DIRECTORY); kept across restarts and
+# upgrades, owned by the dynamic user.
+StateDirectory=hydra-scheduler
+StateDirectoryMode=0700
+WorkingDirectory=%S/hydra-scheduler
+
+Restart=on-failure
+RestartSec=2s
+# The scheduler stops within 10 s; the rest is margin.
+TimeoutStopSec=30s
+
+# Memory: the binary sets its GC limit to 90% of MemoryMax, so
+# it collects harder near the limit instead of being killed.
+MemoryMax=512M
+# CPU: Go sizes its threads to the quota.
+#CPUQuota=200%
+
+# Hardening: the scheduler only needs the network (NATS, and
+# Redis or PostgreSQL) and its state directory.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# @system-service only: Go's runtime raises its open-file limit
+# at start (setrlimit, in @resources), and denying it kills the
+# process. A call outside the set fails with EPERM instead.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

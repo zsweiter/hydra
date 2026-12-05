@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/zsweiter/hydra/bridge"
@@ -19,6 +18,12 @@ import (
 const adminUsage = `usage:
   hydra-scheduler                          run the scheduler
   hydra-scheduler version                  print the version
+  hydra-scheduler probe -live | -ready | -healthy [addr]
+                                           probe a scheduler on ADMIN_ADDR (or addr):
+                                           -live     the process answers
+                                           -ready    NATS, streams and store are up
+                                           -healthy  ready, and occurrences go out
+                                           exit 0 if it passes, 1 with the reason
   hydra-scheduler schedules [--status s] [--limit n] [--offset n]
                                            list schedules; s is active, paused,
                                            finished, cancelled or archived (repeatable)
@@ -26,7 +31,7 @@ const adminUsage = `usage:
   hydra-scheduler schedule <schedule-id>   show a schedule, then its archived
                                            revisions, newest first
 
-Admin commands read the same HYDRA_STORE as the scheduler and
+Admin commands read the same STORE as the scheduler and
 print one JSON object per line. They only read: schedules are
 created, replaced, paused, resumed, cancelled and deleted by
 publishing to a stream (recurrenceaction), so every change is
@@ -67,6 +72,7 @@ func (s *statusList) Set(v string) error {
 			return nil
 		}
 	}
+
 	return fmt.Errorf("unknown status %q", v)
 }
 
@@ -122,13 +128,8 @@ func scheduleView(s *domain.JobSchedule) map[string]any {
 	if prev := bridge.PreviousRevision(s); prev != "" {
 		view["previous"] = prev
 	}
-	for k, v := range s.Metadata {
-		if after, ok := strings.CutPrefix(k, "bridge.state_"); ok {
-			view["state_"+after] = v
-		}
-		if after, ok := strings.CutPrefix(k, "bridge.superseded_"); ok {
-			view["superseded_"+after] = v
-		}
+	for k, v := range bridge.Lifecycle(s) {
+		view[k] = v
 	}
 	return view
 }
@@ -149,7 +150,7 @@ func adminSchedule(ctx context.Context, store storage.ScheduleStore, args []stri
 	for first := true; id != ""; first = false {
 		s, err := store.LoadSchedule(ctx, id)
 		if err != nil && !first {
-			// Archived revisions older than HYDRA_HISTORY_TTL
+			// Archived revisions older than HISTORY_TTL
 			// are purged.
 			return enc.Encode(map[string]any{"id": id, "purged": true})
 		}

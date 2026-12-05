@@ -637,3 +637,65 @@ func ids(schedules []*domain.JobSchedule) []string {
 	}
 	return out
 }
+
+// Window loads merge the shards' due indexes and read only the
+// first hashes: index entries whose hash no longer matches (a
+// lost write, a schedule changed between the two reads) are
+// skipped and more are read, so the limit is still met.
+func TestLoadDue_SkipsStaleIndexEntries(t *testing.T) {
+	s := newDB(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+
+	var batch []*domain.JobSchedule
+	for i := range 300 {
+		id := fmt.Sprintf("s%03d", i)
+		sch := domain.NewJobSchedule(id, id, nil, domain.NewIntervalScheduleRule(time.Minute))
+		sch.Queue = "q"
+		if i%3 != 0 { // every third unset: scored 0, ordered by ID
+			next := now.Add(time.Duration(i%5) * time.Millisecond)
+			sch.NextRunAt = &next
+		}
+		batch = append(batch, &sch)
+	}
+	if _, err := s.SaveSchedules(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := s.LoadDueSchedules(ctx, storage.DueQuery{Before: now.Add(time.Second)})
+	if err != nil || len(all) != 300 {
+		t.Fatalf("loaded %d, %v", len(all), err)
+	}
+
+	// Stale entries ahead of everything: in the index, no hash.
+	for i := range 200 {
+		id := fmt.Sprintf("gone%03d", i)
+		if err := s.rdb.ZAdd(ctx, s.k.due(domain.ScheduleShard(id)), redis.Z{Score: 0, Member: id}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// And one whose hash moved past the window.
+	if err := s.rdb.HSet(ctx, s.k.schedule("s001"), "next_run_at", now.Add(time.Hour).UnixMilli()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, id := range ids(all) {
+		if id != "s001" {
+			want = append(want, id)
+		}
+	}
+
+	for _, limit := range []int{0, 1, 10, 150, 299, 400} {
+		got, err := s.LoadDueSchedules(ctx, storage.DueQuery{Before: now.Add(time.Second), Limit: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := want
+		if limit > 0 && limit < len(w) {
+			w = w[:limit]
+		}
+		if fmt.Sprint(ids(got)) != fmt.Sprint(w) {
+			t.Fatalf("limit %d = %v, want %v", limit, ids(got), w)
+		}
+	}
+}

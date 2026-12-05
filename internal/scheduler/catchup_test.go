@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
-	"github.com/zsweiter/hydra/internal/storage/memory"
 	"github.com/zsweiter/hydra/storage"
+	"github.com/zsweiter/hydra/storage/memory"
 )
 
 // claimLog records the successful claims made on a store.
