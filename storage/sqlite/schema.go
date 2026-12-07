@@ -11,6 +11,11 @@ import (
 
 // use ha_* prefix for prevent name colision if user provided external conection
 func (s *Storage) migrate() error {
+	// The schema the binary carries: everything when built for
+	// the embedded library, and only what the scheduler uses
+	// when built with the hydra_scheduler tag (see
+	// schema_scheduler.go): no worker tables that would read as
+	// dead weight in a scheduler-only deployment.
 	_, err := s.db.ExecContext(context.Background(), `
 		CREATE TABLE IF NOT EXISTS ha_jobs (
 			id TEXT PRIMARY KEY,
@@ -65,32 +70,49 @@ func (s *Storage) migrate() error {
 			updated_at INTEGER NOT NULL
 		);
 
-		CREATE TABLE IF NOT EXISTS ha_paused_queues (
-			queue TEXT PRIMARY KEY
-		);
-
 		CREATE TABLE IF NOT EXISTS ha_instances (
 			id TEXT PRIMARY KEY,
 			expires_at INTEGER NOT NULL
-		);
-		
-		CREATE TABLE IF NOT EXISTS ha_dead_letters (
-			id TEXT PRIMARY KEY,
-			queue TEXT NOT NULL,
-			payload BLOB,
-			error TEXT DEFAULT '',
-			failed_at INTEGER NOT NULL,
-			attempts INTEGER DEFAULT 0
 		);
 	`)
 	if err != nil {
 		return err
 	}
 
+	if !schedulerOnly {
+		// Worker-only tables: queue pausing and dead letters
+		// belong to the embedded library's worker pool; a
+		// scheduler-only database never uses them.
+		if _, err := s.db.ExecContext(context.Background(), `
+			CREATE TABLE IF NOT EXISTS ha_paused_queues (
+				queue TEXT PRIMARY KEY
+			);
+
+			CREATE TABLE IF NOT EXISTS ha_dead_letters (
+				id TEXT PRIMARY KEY,
+				queue TEXT NOT NULL,
+				payload BLOB,
+				error TEXT DEFAULT '',
+				failed_at INTEGER NOT NULL,
+				attempts INTEGER DEFAULT 0
+			);
+		`); err != nil {
+			return err
+		}
+	}
+
 	if _, err := s.addColumnIfMissing("ha_schedules", "rule_offset_nanos", "INTEGER DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err := s.addColumnIfMissing("ha_schedules", "version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// A job given new data while it runs keeps it here until it
+	// runs again (storage.RunningJobInterrupter).
+	if _, err := s.addColumnIfMissing("ha_leases", "interrupted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := s.addColumnIfMissing("ha_leases", "next_data", "BLOB"); err != nil {
 		return err
 	}
 	if added, err := s.addColumnIfMissing("ha_schedules", "shard", "INTEGER NOT NULL DEFAULT 0"); err != nil {

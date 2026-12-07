@@ -190,6 +190,10 @@ type queue struct {
 	// instanceID identifies this instance among those sharing
 	// the storage, which split the schedule shards.
 	instanceID string
+
+	// dataMu serialises this instance's data changes, so two
+	// patches of one schedule both apply.
+	dataMu sync.Mutex
 }
 
 // New creates a new hydra queue instance.

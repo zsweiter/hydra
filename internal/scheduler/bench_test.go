@@ -321,3 +321,51 @@ func TestFire_NoOutboxStopsRetryingCancelled(t *testing.T) {
 		t.Fatalf("%d delivery attempts, want 1: the cancelled schedule must not be retried", n)
 	}
 }
+
+// An occurrence whose delivery is retried carries the data
+// saved meanwhile, e.g. by another instance that did not
+// notify this one.
+func TestFire_NoOutboxRetryCarriesNewData(t *testing.T) {
+	store := memory.New()
+	ctx := context.Background()
+	due := time.Now().Add(-time.Second).Truncate(time.Millisecond)
+	sch := domain.NewJobSchedule("s", "s", []byte("v1"), domain.NewCronScheduleRule("0 9 * * *"))
+	sch.Queue = "q"
+	sch.NextRunAt = &due
+	if err := store.SaveSchedule(ctx, &sch); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var seen []string
+	startScheduler(t, store, func(s *Scheduler) {
+		s.SetOutbox(false)
+		s.SetDirect(func(domain.QueueName) DirectFunc {
+			return func(_ context.Context, jobs []*domain.Job) []error {
+				mu.Lock()
+				defer mu.Unlock()
+				seen = append(seen, string(jobs[0].Data)+"/"+jobs[0].Metadata["rev"])
+				if len(seen) == 1 {
+					got, _ := store.LoadSchedule(ctx, "s")
+					got.Data, got.Metadata = []byte("v2"), map[string]string{"rev": "2"}
+					if err := store.SaveSchedule(ctx, got); err != nil {
+						t.Error(err)
+					}
+					return []error{fmt.Errorf("broker down")}
+				}
+				return nil
+			}
+		})
+	})
+
+	waitFor(t, 10*time.Second, "claimed after delivery", func() bool {
+		got, _ := store.LoadSchedule(ctx, "s")
+		return got.GeneratedJobs == 1
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[0] != "v1/" || seen[1] != "v2/2" {
+		t.Fatalf("attempts %v, want v1 then the new data", seen)
+	}
+}

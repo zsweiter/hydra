@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -40,6 +41,8 @@ const (
 	metaStateAction  = "bridge.state_action"
 	metaStateAt      = "bridge.state_at"
 	metaDeleted      = "bridge.deleted"
+	metaDataAction   = "bridge.data_action"
+	metaRestored     = "bridge.restored"
 )
 
 // Outcome tells an adapter what to do with a message.
@@ -103,7 +106,7 @@ func hasRecurrence(attrs map[string]string) bool {
 func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	results := make([]Result, len(msgs))
 
-	t := &txn{bridge: b, states: map[string]*keyState{}}
+	t := &txn{ctx: ctx, bridge: b, states: map[string]*keyState{}}
 	var keys []string
 	for i, msg := range msgs {
 		it, res, ok := b.read(i, msg)
@@ -207,10 +210,33 @@ func (b *Bridge) read(i int, msg Message) (it item, res Result, ok bool) {
 	if !found {
 		return it, b.discard(msg, fmt.Errorf("%w: definitions are published under %q, not on %s", contract.ErrInvalid, b.prefix, msg.Subject)), false
 	}
+	// "|" joins subject and id into the schedule's key: a
+	// subject carrying it would collide with another schedule's
+	// key and let one schedule shadow another.
+	if strings.Contains(subject, "|") {
+		return it, b.discard(msg, fmt.Errorf("%w: subject %s must not contain '|'", contract.ErrInvalid, msg.Subject)), false
+	}
+	// A body the broker would not take back: it enters, its
+	// occurrence never publishes, and the schedule retries
+	// forever. Discard it here instead.
+	if b.maxData > 0 && len(msg.Data) > b.maxData {
+		return it, b.discard(msg, fmt.Errorf("%w: the body is %d bytes, over the %d maximum (MAX_DATA)", contract.ErrInvalid, len(msg.Data), b.maxData)), false
+	}
 	def, err := contract.ParseDefinition(attrs)
 	if err == nil && b.prefix != "" && strings.HasPrefix(def.Target, b.prefix) {
 		// Occurrences there would come back as definitions.
 		err = fmt.Errorf("%w: %s %s is under the definitions prefix %q", contract.ErrInvalid, contract.AttrTarget, def.Target, b.prefix)
+	}
+	if err == nil && def.Target != "" {
+		// A target the broker would reject turns the schedule
+		// into poison: it fires, the publish fails, and it
+		// retries forever without advancing.
+		err = checkTarget(def.Target)
+	}
+	if err == nil && def.Action == contract.ActionPatch {
+		// patch is the only action that reads data: RFC 7386,
+		// so its body must be JSON. Everything else is opaque.
+		err = checkBody(msg.Data)
 	}
 	if err != nil {
 		return it, b.discard(msg, err), false
@@ -235,6 +261,43 @@ func (b *Bridge) discard(msg Message, err error) Result {
 	b.metrics.DefinitionsInvalid.Add(1)
 	b.log.Warn("discarding invalid definition", logger.Fields{"subject": msg.Subject, "id": msg.ID, "error": err.Error()})
 	return Result{Outcome: Discard, Err: err}
+}
+
+// checkTarget reports whether target is publishable as a
+// subject: whitespace-free, control-character-free, and without
+// wildcards or empty tokens. Whitespace breaks every broker
+// (and lets a target carry injected headers); wildcards never
+// name a literal subject (a JetStream publish on one has no
+// stream and fails forever, a poison schedule); an empty token
+// is not a subject.
+func checkTarget(target string) error {
+	if strings.ContainsAny(target, "*>") {
+		return fmt.Errorf("%w: %s %q: wildcards cannot be published", contract.ErrInvalid, contract.AttrTarget, target)
+	}
+	for _, r := range target {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("%w: %s %q: whitespace and control characters are not publishable", contract.ErrInvalid, contract.AttrTarget, target)
+		}
+	}
+	for _, token := range strings.Split(target, ".") {
+		if token == "" {
+			return fmt.Errorf("%w: %s %q: empty subject token", contract.ErrInvalid, contract.AttrTarget, target)
+		}
+	}
+	return nil
+}
+
+// checkBody requires a patch's body to be JSON: patch merges
+// JSON (RFC 7386), so anything else could never apply. Every
+// other action's body is opaque: hydra stores and republishes
+// it byte for byte without reading it, whatever its format
+// (JSON, Protobuf, Avro...). A stored body that is not JSON
+// fails the patch itself, in changeData.
+func checkBody(data []byte) error {
+	if !json.Valid(data) {
+		return fmt.Errorf("%w: the body of %s=%s must be a JSON Merge Patch", contract.ErrInvalid, contract.AttrAction, contract.ActionPatch)
+	}
+	return nil
 }
 
 // effect is what a message changed, counted once it is saved.
@@ -263,6 +326,9 @@ func (b *Bridge) count(e effect, it item) {
 		b.metrics.DefinitionsCancelled.Add(1)
 	case contract.ActionDelete:
 		b.metrics.DefinitionsDeleted.Add(1)
+	case contract.ActionPut, contract.ActionPatch, contract.ActionRollback:
+		b.metrics.DataChanges.Add(1)
+		fields["revision"] = e.revision
 	}
 	b.log.Debug("definition "+e.name, fields)
 }
@@ -282,11 +348,16 @@ type keyState struct {
 	orig, cur *domain.JobSchedule
 	dirty     bool
 	owners    []int // messages whose change is in cur
+	// firstFrom, when set and before now, is where cur's first
+	// occurrence is looked for from instead of now (see
+	// firstFrom).
+	firstFrom time.Time
 }
 
 // txn applies a batch of changes in memory, in order, and
 // collects the writes.
 type txn struct {
+	ctx      context.Context
 	bridge   *Bridge
 	states   map[string]*keyState
 	items    []item
@@ -309,7 +380,11 @@ func (t *txn) writes() ([]*domain.JobSchedule, [][]int) {
 		}
 		st.dirty = false
 		live := st.cur
-		if err := scheduling.Prepare(live, st.orig, now); err != nil {
+		from := now
+		if !st.firstFrom.IsZero() && st.firstFrom.Before(now) {
+			from = st.firstFrom
+		}
+		if err := scheduling.Prepare(live, st.orig, from); err != nil {
 			// Built from a rule validated in apply: unreachable.
 			t.bridge.log.Error(fmt.Errorf("prepare %s: %w", it.key, err))
 			continue
@@ -345,6 +420,9 @@ func (t *txn) apply(it item) Result {
 	trace := traceID(it.attrs)
 	if it.def.ChangesState() {
 		return t.changeState(it, st, trace)
+	}
+	if it.def.ChangesData() {
+		return t.changeData(it, st, trace)
 	}
 
 	fp := fingerprint(it.attrs, it.target(), it.msg.Data)
@@ -393,5 +471,6 @@ func (t *txn) apply(it item) Result {
 
 	sch.Metadata[metaRevision] = strconv.Itoa(revision)
 	st.cur = sch
+	st.firstFrom = firstFrom(it, sch)
 	return t.done(it, st, effect{name: "registered", revision: revision, trace: trace})
 }

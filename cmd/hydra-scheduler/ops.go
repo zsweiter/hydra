@@ -118,6 +118,7 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 		{"resumed", &m.DefinitionsResumed},
 		{"cancelled", &m.DefinitionsCancelled},
 		{"deleted", &m.DefinitionsDeleted},
+		{"data_changed", &m.DataChanges},     // put, patch or rollback: a new revision
 		{"stale", &m.DefinitionsStale},       // older than the stored change
 		{"conflict", &m.DefinitionsConflict}, // create over a different live definition
 		{"unknown", &m.DefinitionsUnknown},   // change of a schedule that does not exist
@@ -136,7 +137,7 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	gauge("hydra_schedules_loaded", "Schedules held in memory (due within the window).", float64(st.Loaded))
 	gauge("hydra_catchup_backlog", "Catch-up schedules still replaying missed occurrences.", float64(st.Backlog))
 	gauge("hydra_shards_owned", "Schedule shards owned by this instance.", float64(st.Shards))
-	counter("hydra_history_purged_total", "Ended, cancelled and archived schedules deleted after HISTORY_TTL.", st.Purged)
+	counter("hydra_history_purged_total", "History records deleted: ended, cancelled and archived schedules after HISTORY_TTL, and archived revisions beyond HISTORY_REVISIONS.", st.Purged)
 
 	fmt.Fprintf(&b, "# HELP hydra_store_errors_total Failed store operations, retried: definitions not stored (consumer) or schedules not loaded, claimed or synced (scheduler).\n"+
 		"# TYPE hydra_store_errors_total counter\n"+

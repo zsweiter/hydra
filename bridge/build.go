@@ -60,6 +60,12 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 		// Anchoring to the message keeps RRULE and interval
 		// occurrences aligned across restarts and redeliveries.
 		start := anchor
+		if d.Type == contract.TypeRRule {
+			// RRULE has second precision (rrule-go truncates
+			// DTSTART): a fractional anchor would put the
+			// occurrence on it before the start bound.
+			start = start.Truncate(time.Second)
+		}
 		if d.Start != nil {
 			start = *d.Start
 		}
@@ -120,6 +126,21 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 }
 
 // onceAt resolves the time of a once rule: an RFC 3339 time, an
+// firstFrom is the time sch, built from it, looks for its
+// first occurrence from. An RRULE anchored to its message (no
+// recurrencestart) looks from just before the anchor, so an
+// occurrence on the anchor itself, which COUNT counts, is not
+// skipped because the message was processed a moment later.
+// Zero for other rules: their first occurrence is the first
+// after now.
+func firstFrom(it item, sch *domain.JobSchedule) time.Time {
+	if it.def.Type != contract.TypeRRule || it.def.Start != nil || sch.Rule.StartAt == nil {
+		return time.Time{}
+	}
+
+	return sch.Rule.StartAt.Add(-time.Nanosecond)
+}
+
 // ISO 8601 delay from anchor, or anchor itself when empty.
 func onceAt(rule string, anchor time.Time) (time.Time, error) {
 	if rule == "" {

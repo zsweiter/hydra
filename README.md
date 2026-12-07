@@ -221,6 +221,61 @@ q.RemoveSchedule(ctx, "tasks", scheduleID) // kept as history with status cancel
 q.DeleteSchedule(ctx, "tasks", scheduleID) // removed for good
 ```
 
+### Change only the data
+
+`ChangeScheduleData` changes what a schedule's jobs carry and nothing else:
+its rule, progress and state stay as they are.
+
+```go
+// Replace the data, merge a JSON Merge Patch (RFC 7386) into it, or restore a
+// former revision's.
+res, err := q.ChangeScheduleData(ctx, "billing", "sub-42", hydra.DataChange{
+    Op:    hydra.DataPatch,
+    Data:  []byte(`{"plan":"business","amount":29990}`),
+    Apply: hydra.ApplyInstant, // the jobs already generated get the new data too
+})
+// res.Revision: 2. res.Rewritten: pending jobs rewritten. res.Interrupted: running jobs stopped.
+
+q.ChangeScheduleData(ctx, "billing", "sub-42", hydra.DataChange{Op: hydra.DataRollback}) // revision 1's data
+```
+
+| `Apply`               | Jobs already generated                                                                                                                       |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ApplyNext` (default) | Keep their data; occurrences generated from now on carry the new one                                                                         |
+| `ApplyInstant`        | Those no worker has taken (waiting to run or to be retried) are rewritten too, and those running are stopped and run again with the new data |
+
+Each change archives the current revision as `<id>#<n>` (status `archived`)
+and makes revision n+1, recorded in the metadata as `hydra.revision`, which
+every job copies. A rollback restores any revision still kept (`HistoryTTL`)
+as a new revision. Changes on one instance apply in turn; across instances the
+last written wins, unless they carry a `Version` (required once the schedule
+has one). An occurrence generated at the very moment of the change may still
+carry the previous data.
+
+With `ApplyInstant`, a running job's context is cancelled with cause
+`hydra.ErrJobDataChanged`. If its handler returns an error, the job runs again
+with the new data, without counting an attempt; a handler that ignores its
+context and succeeds completes, recorded with the data it ran with. Jobs
+running on this instance stop at once, those on other instances at their next
+lease extension (every `LeaseTTL/3`), so `Interrupted` counts jobs told to
+stop, not jobs stopped. Until it runs again, an interrupted job still shows
+the data it runs with:
+
+```go
+q.Handle("billing", func(ctx context.Context, job *hydra.Job) error {
+    if err := charge(ctx, job.Data); err != nil {
+        if errors.Is(context.Cause(ctx), hydra.ErrJobDataChanged) {
+            // Stopped for new data: it runs again, nothing to report.
+        }
+        return err
+    }
+    return nil
+})
+```
+
+Stopping only helps before the work is done: a handler should check its
+context before the step that cannot be undone (charging), not after.
+
 ### History
 
 ```go
@@ -484,6 +539,12 @@ type Storage interface {
 }
 ```
 
+A store may also implement `storage.PendingJobDataUpdater` and
+`storage.RunningJobInterrupter`, which `ApplyInstant` needs to rewrite pending
+jobs and stop running ones (every bundled store does; `ChangeScheduleData`
+with `ApplyInstant` fails on a store missing either), and the optional
+interfaces documented in `storage`.
+
 `storage/storagetest` checks an implementation against what the scheduler
 expects (`storagetest.Run`) and benchmarks it (`storagetest.Bench`); every
 bundled store runs both.
@@ -619,7 +680,8 @@ JetStream (Kafka is planned) and it only consumes and republishes:
    subject of its occurrences under a prefix: `schedule.notification.adherence`
    schedules occurrences on `notification.adherence`.
 2. The scheduler stores it as a schedule, the body byte for byte, without
-   reading it.
+   reading it: the data may be JSON, Protobuf, Avro or anything else, and
+   occurrences carry the very same bytes.
 3. On every occurrence it publishes the event on the subject **without the
    prefix**, with the same body and headers, a new `ce-id` and `ce-time`,
    `ce-hydra*` attributes and no `ce-recurrence*` ones.
@@ -651,14 +713,17 @@ driven by `recurrenceaction`. The scheduler has no API: every change goes
 through the stream, so changes are ordered (by when the stream stored them)
 and traced.
 
-| Action             | Effect                                                                           | Repeated                                                                                                                                              |
-| ------------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create` (default) | Stores the definition, revision 1                                                | The same definition changes nothing. A different one under the id of a live schedule is rejected (`hydra_definitions_conflict_total`): send `replace` |
-| `replace`          | Archives the current revision as `<subject>\|<id>#<n>` and starts revision n+1   | The same definition changes nothing                                                                                                                   |
-| `pause`            | Stops firing                                                                     | No effect                                                                                                                                             |
-| `resume`           | Continues from the next occurrence after now; those due while paused are skipped | No effect                                                                                                                                             |
-| `cancel`           | Stops for good, kept as history                                                  | No effect                                                                                                                                             |
-| `delete`           | Removes the schedule, its body and its archived revisions, leaving a tombstone   | No effect                                                                                                                                             |
+| Action             | Effect                                                                            | Repeated                                                                                                                                              |
+| ------------------ | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create` (default) | Stores the definition, revision 1                                                 | The same definition changes nothing. A different one under the id of a live schedule is rejected (`hydra_definitions_conflict_total`): send `replace` |
+| `replace`          | Archives the current revision as `<subject>\|<id>#<n>` and starts revision n+1    | The same definition changes nothing                                                                                                                   |
+| `pause`            | Stops firing                                                                      | No effect                                                                                                                                             |
+| `resume`           | Continues from the next occurrence after now; those due while paused are skipped  | No effect                                                                                                                                             |
+| `cancel`           | Stops for good, kept as history                                                   | No effect                                                                                                                                             |
+| `delete`           | Removes the schedule, its body and its archived revisions, leaving a tombstone    | No effect                                                                                                                                             |
+| `put`              | Replaces the data (the body) with the message's, keeping rule, progress and state | The same data changes nothing                                                                                                                         |
+| `patch`            | Merges the message's JSON Merge Patch (RFC 7386) into the data                    | Already applied: nothing changes                                                                                                                      |
+| `rollback`         | Restores the data of revision `recurrencerevision` (default the previous one)     | A new revision each time, unless the data is already that                                                                                             |
 
 - **Idempotent.** Producers can retry freely: a definition is recognised by a
   fingerprint of its recurrence, type, source, content type and body, whatever
@@ -673,6 +738,17 @@ and traced.
 - **Occurrences say where they come from:** `ce-hydraschedule`,
   `ce-hydraoccurrence` (the nominal time, without offset or jitter),
   `ce-hydrarevision` and `ce-hydratrace`; `ce-traceparent` is inherited.
+- **Data changes keep the rule.** `put`, `patch` and `rollback` make a new
+  revision with other data and everything else as it was, and reject rule
+  attributes. Occurrences published afterwards carry the new data (see
+  [CONTRACT.md](docs/CONTRACT.md#changing-only-the-data)).
+- **The data is opaque; the history is bounded.** Every body but a `patch`'s
+  is stored and republished byte for byte, never read; `patch` is the one
+  action that reads data, and it needs JSON on both sides. `HISTORY_REVISIONS`
+  (default 3) keeps only the newest archived revisions of each schedule, next
+  to `HISTORY_TTL`, so a schedule under constant change cannot grow history
+  without bound. A `rollback` to a revision past the retention is discarded
+  with a clear error.
 - **Out of order is safe.** A change older than the stored one (by stream
   time) is ignored. A cancel or delete processed before the definition it
   targets leaves a tombstone that rejects it.
@@ -730,6 +806,8 @@ All environment variables are also documented in
 | `STORE`                              | `sqlite:hydra.db` (default of the sqlite build), `redis://host:6379/0`, `redis-cluster://host:7000?addr=host:7001` or `postgres://user:pass@host:5432/db`; redis URLs take `?prefix=`                         |
 | `SYNC_INTERVAL`                      | How often instances sharing a store renew their membership and resync (default `PT5S` with Redis and PostgreSQL, off with SQLite)                                                                             |
 | `HISTORY_TTL`                        | Delete ended, cancelled and archived schedules older than this (default `P7D`, `0` keeps them)                                                                                                                |
+| `HISTORY_REVISIONS`                  | Archived revisions kept per schedule, newest first; older ones are deleted as new revisions are made (default `3`, `0` keeps them all)                                                                        |
+| `MAX_DATA`                           | Largest definition body, in bytes; a bigger one is discarded (default `1048576`, the NATS `max_payload` default). Keep it at or under the broker's limit, so a stored body is always publishable back         |
 | `CONSUMER_WORKERS`, `CONSUMER_BATCH` | Workers processing definitions at once, at most (in order per schedule; they start with the load and stop when idle), and definitions stored per write (default 16, 2 with SQLite, which has one writer; 256) |
 | `FIRE_BATCH`, `CLAIM_CONCURRENCY`    | Due schedules fired together, and concurrent claim round trips per batch (default 512; 4, or 1 with SQLite)                                                                                                   |
 | `CATCHUP_BATCH`                      | Occurrences a `catch_up` schedule replays per claim (default 100)                                                                                                                                             |
@@ -771,21 +849,21 @@ redeliveries, stream rates) come from NATS monitoring (`/jsz`,
 so they are not repeated. No metric is labelled by subject or schedule: that
 cardinality grows with the producers.
 
-| Metric                                                                  | Why                                                                                                                                                                                                                               |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hydra_definitions_total{result}`                                       | What producers send and what came of it: `registered`, `replaced`, `duplicate`, `paused`, `resumed`, `cancelled`, `deleted`, `stale`, `conflict`, `unknown`, `invalid`. Alert on the last three: a producer breaking the contract |
-| `hydra_messages_ignored_total`                                          | Messages without recurrence under the prefix: someone publishes something else there                                                                                                                                              |
-| `hydra_occurrences_published_total`, `hydra_publish_errors_total`       | Throughput, and occurrences JetStream refused (retried)                                                                                                                                                                           |
-| `hydra_publish_delay_seconds` (histogram)                               | How late occurrences are published: the scheduler's SLO. Its p99 shows an overloaded instance or store before anything fails                                                                                                      |
-| `hydra_deliveries_retried_total`, `hydra_schedules_stalled`             | Delivery retries, and schedules failing ten times in a row (alert)                                                                                                                                                                |
-| `hydra_store_errors_total{component}`                                   | Store operations that failed and are retried, while consuming definitions or while scheduling (alert)                                                                                                                             |
-| `hydra_occurrences_claimed_total`, `hydra_claims_lost_total`            | Occurrences fired by this instance; lost claims grow while instances rebalance                                                                                                                                                    |
-| `hydra_schedules_loaded`, `hydra_catchup_backlog`, `hydra_shards_owned` | Memory held, misfires still replaying, share of the cluster                                                                                                                                                                       |
-| `hydra_history_purged_total`                                            | That `HISTORY_TTL` runs                                                                                                                                                                                                           |
-| `hydra_nats_connected`, `hydra_nats_reconnects_total`                   | Connection up, and how often it flaps                                                                                                                                                                                             |
-| `hydra_streams_down`, `hydra_consumer_restarts_total`                   | Streams not being consumed (alert), and consumers recreated after being lost                                                                                                                                                      |
-| `hydra_consumer_workers`                                                | Consumer workers running: idle at 0, at `CONSUMER_WORKERS` under sustained load                                                                                                                                                   |
-| `hydra_build_info{version}`                                             | Which version runs where, during a rollout                                                                                                                                                                                        |
+| Metric                                                                  | Why                                                                                                                                                                                                                                               |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hydra_definitions_total{result}`                                       | What producers send and what came of it: `registered`, `replaced`, `duplicate`, `paused`, `resumed`, `cancelled`, `deleted`, `data_changed`, `stale`, `conflict`, `unknown`, `invalid`. Alert on the last three: a producer breaking the contract |
+| `hydra_messages_ignored_total`                                          | Messages without recurrence under the prefix: someone publishes something else there                                                                                                                                                              |
+| `hydra_occurrences_published_total`, `hydra_publish_errors_total`       | Throughput, and occurrences JetStream refused (retried)                                                                                                                                                                                           |
+| `hydra_publish_delay_seconds` (histogram)                               | How late occurrences are published: the scheduler's SLO. Its p99 shows an overloaded instance or store before anything fails                                                                                                                      |
+| `hydra_deliveries_retried_total`, `hydra_schedules_stalled`             | Delivery retries, and schedules failing ten times in a row (alert)                                                                                                                                                                                |
+| `hydra_store_errors_total{component}`                                   | Store operations that failed and are retried, while consuming definitions or while scheduling (alert)                                                                                                                                             |
+| `hydra_occurrences_claimed_total`, `hydra_claims_lost_total`            | Occurrences fired by this instance; lost claims grow while instances rebalance                                                                                                                                                                    |
+| `hydra_schedules_loaded`, `hydra_catchup_backlog`, `hydra_shards_owned` | Memory held, misfires still replaying, share of the cluster                                                                                                                                                                                       |
+| `hydra_history_purged_total`                                            | Records `HISTORY_TTL` or `HISTORY_REVISIONS` deleted                                                                                                                                                                                              |
+| `hydra_nats_connected`, `hydra_nats_reconnects_total`                   | Connection up, and how often it flaps                                                                                                                                                                                                             |
+| `hydra_streams_down`, `hydra_consumer_restarts_total`                   | Streams not being consumed (alert), and consumers recreated after being lost                                                                                                                                                                      |
+| `hydra_consumer_workers`                                                | Consumer workers running: idle at 0, at `CONSUMER_WORKERS` under sustained load                                                                                                                                                                   |
+| `hydra_build_info{version}`                                             | Which version runs where, during a rollout                                                                                                                                                                                                        |
 
 ### Logs
 
@@ -808,9 +886,9 @@ code:
 
 | Store                    | Image                                             | Binary (amd64)                              |
 | ------------------------ | ------------------------------------------------- | ------------------------------------------- |
-| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-sqlite`   | 11.6 MB, CGO linked statically against musl |
-| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-redis`    | 10.7 MB, pure Go                            |
-| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.5-postgres` | 13.5 MB, pure Go                            |
+| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-sqlite`   | 11.6 MB, CGO linked statically against musl |
+| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-redis`    | 10.7 MB, pure Go                            |
+| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-postgres` | 13.5 MB, pure Go                            |
 
 Images are multi-arch (`linux/amd64`, `linux/arm64`) and built `FROM scratch`:
 the static binary, CA certificates and nothing else. Their health check is the
@@ -875,7 +953,7 @@ at native speed on amd64 and no local cross toolchain is needed:
 make scheduler                 # bin/hydra-scheduler-{sqlite,redis,postgres} for this machine
 make scheduler-redis           # just one (sqlite needs a C compiler)
 make scheduler-binaries        # bin/linux_{amd64,arm64}/hydra-scheduler-<store>
-make scheduler-images          # hydra-scheduler:0.2.5-<store> and :<store>, multi-arch
+make scheduler-images          # hydra-scheduler:0.2.8-<store> and :<store>, multi-arch
 make scheduler-images PUSH=1 IMAGE=registry.example.com/hydra-scheduler
 make scheduler-images STORES=redis PLATFORMS=linux/arm64
 ```

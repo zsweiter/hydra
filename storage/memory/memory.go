@@ -5,6 +5,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -20,6 +21,11 @@ type leaseEntry struct {
 	job       *domain.Job
 	workerID  string
 	expiresAt time.Time
+
+	// interrupted marks a job given new data while it runs, and
+	// next is that data (see storage.RunningJobInterrupter).
+	interrupted bool
+	next        []byte
 }
 
 // Storage is an in-memory Storage implementation for
@@ -40,7 +46,11 @@ type Storage struct {
 	jobs map[string]*domain.Job
 }
 
-var _ storage.Storage = (*Storage)(nil)
+var (
+	_ storage.Storage               = (*Storage)(nil)
+	_ storage.PendingJobDataUpdater = (*Storage)(nil)
+	_ storage.RunningJobInterrupter = (*Storage)(nil)
+)
 
 // New creates a new in-memory storage.
 func New() *Storage {
@@ -209,6 +219,9 @@ func (s *Storage) ExtendLease(_ context.Context, jobID string, ttl time.Duration
 
 	entry.expiresAt = time.Now().Add(ttl)
 	s.leases[jobID] = entry
+	if entry.interrupted {
+		return storage.ErrInterrupted
+	}
 	return nil
 }
 
@@ -216,9 +229,15 @@ func (s *Storage) FailJob(_ context.Context, job *domain.Job, failErr error) (st
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	entry, leased := s.leases[job.ID]
 	delete(s.leases, job.ID)
 
-	if nextRun, retry := job.Fail(time.Now().UTC()); retry {
+	nextRun, retry := job.Fail(time.Now().UTC())
+	if retry && leased && entry.interrupted {
+		// Retried with the data given while it ran.
+		job.Data = entry.next
+	}
+	if retry {
 		s.insertScheduled(job)
 		return storage.FailResult{
 			Action:    storage.FailActionRetry,
@@ -276,9 +295,10 @@ func (s *Storage) RecoverOrphaned(_ context.Context, before time.Time) (int, err
 	for id, entry := range s.leases {
 		if entry.expiresAt.Before(before) {
 			delete(s.leases, id)
-			entry.job.Status = domain.StatusPending
-			entry.job.UpdatedAt = time.Now().UTC()
-			s.ready[entry.job.Queue] = append(s.ready[entry.job.Queue], entry.job)
+			job := s.withNextData(entry)
+			job.Status = domain.StatusPending
+			job.UpdatedAt = time.Now().UTC()
+			s.ready[job.Queue] = append(s.ready[job.Queue], job)
 			recovered++
 		}
 	}
@@ -575,6 +595,78 @@ func (s *Storage) ListJobs(_ context.Context, q storage.JobQuery) ([]*domain.Job
 	}
 	sort.Slice(matched, func(i, j int) bool { return matched[i].UpdatedAt.After(matched[j].UpdatedAt) })
 	return page(matched, 0, q.Limit), nil
+}
+
+func (s *Storage) UpdatePendingJobData(_ context.Context, scheduleID string, data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := 0
+	now := time.Now().UTC()
+	for _, job := range s.jobs {
+		if job.ScheduleID == nil || *job.ScheduleID != scheduleID || job.Status != domain.StatusPending {
+			continue
+		}
+		if _, leased := s.leases[job.ID]; leased {
+			continue
+		}
+		job.Data = slices.Clone(data)
+		job.UpdatedAt = now
+		n++
+	}
+	return n, nil
+}
+
+func (s *Storage) InterruptRunningJobs(_ context.Context, scheduleID string, data []byte) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var ids []string
+	for id, entry := range s.leases {
+		job := entry.job
+		if job.ScheduleID == nil || *job.ScheduleID != scheduleID {
+			continue
+		}
+		if bytes.Equal(job.Data, data) {
+			// Back to the data it runs with.
+			entry.interrupted, entry.next = false, nil
+		} else {
+			entry.interrupted, entry.next = true, bytes.Clone(data)
+			ids = append(ids, id)
+		}
+		s.leases[id] = entry
+	}
+	return ids, nil
+}
+
+func (s *Storage) ReleaseJob(_ context.Context, jobID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.leases[jobID]
+	if !ok {
+		return fmt.Errorf("lease not found: %s", jobID)
+	}
+	delete(s.leases, jobID)
+	job := s.withNextData(entry)
+	job.Status = domain.StatusPending
+	job.RunAt = time.Now().UTC()
+	job.UpdatedAt = job.RunAt
+	s.ready[job.Queue] = append(s.ready[job.Queue], job)
+	return nil
+}
+
+// withNextData returns the job of a lease ending, with the data
+// it was given while it ran, if any: a copy, as a worker may
+// still hold the job it was given.
+func (s *Storage) withNextData(entry leaseEntry) *domain.Job {
+	if !entry.interrupted {
+		return entry.job
+	}
+	next := *entry.job
+	next.Data = entry.next
+	s.jobs[next.ID] = &next
+	return &next
 }
 
 func (s *Storage) SetQueuePaused(_ context.Context, queue domain.QueueName, paused bool) error {

@@ -4,7 +4,9 @@ hydra-scheduler reads recurrence definitions from broker streams and publishes
 their occurrences back. Both are **CloudEvents 1.0 in binary content mode**:
 every attribute travels in a header and the message body is the event's
 `data`, which hydra stores and republishes **byte for byte, without reading
-it**. The body can be JSON, Protobuf, Avro or anything else.
+it**. The body can be JSON, Protobuf, Avro or anything else: hydra never
+reads it, only stores it and sends it to the target. The one exception is a
+`patch`, which merges JSON into a stored JSON body.
 
 The recurrence travels in extension attributes named `recurrence*`. Messages
 without them are not definitions: hydra ignores them.
@@ -75,20 +77,21 @@ Any other header (the application's own) is kept and republished too.
 
 ### Recurrence attributes
 
-| Attribute                          | Type      | Required                         | Values                                                                                                                                                                      |
-| ---------------------------------- | --------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `recurrenceid`                     | String    | **always**                       | The producer's stable id of the schedule, without `#`. Only the producer knows how to keep it consistent, so hydra never derives it                                         |
-| `recurrenceaction`                 | String    | no                               | `create` (default), `replace`, `pause`, `resume`, `cancel`, `delete`                                                                                                        |
-| `recurrencetype`                   | String    | create, replace                  | `cron`, `rrule`, `interval`, `once`                                                                                                                                         |
-| `recurrencerule`                   | String    | create, replace (but `once` now) | Cron or RRULE expression; for `interval` an ISO 8601 duration (`PT30S`); for `once` an RFC 3339 time or an ISO 8601 delay from when the broker received the event (`PT10M`) |
-| `recurrenceoffset`                 | Duration  | no                               | Shift of every occurrence, may be negative: `-PT5M` fires five minutes early                                                                                                |
-| `recurrencejitter`                 | Duration  | no                               | Spreads occurrences over `[0, jitter)` with a fixed shift per schedule, to flatten peaks                                                                                    |
-| `recurrencestart`, `recurrenceend` | Timestamp | no                               | RFC 3339 bounds of the nominal occurrences. Without a start, `interval` and RRULE are anchored to when the broker received the event                                        |
-| `recurrencecount`                  | Integer   | no                               | Maximum occurrences; absent or 0 = unlimited                                                                                                                                |
-| `recurrencetimezone`               | String    | no                               | IANA zone (`America/Santiago`); default `UTC`                                                                                                                               |
-| `recurrencemisfire`                | String    | no                               | What to do with occurrences missed while no scheduler ran: `skip`, `run_once` (default), `catch_up`                                                                         |
-| `recurrencepriority`               | Integer   | no                               | Lower first, when several are due or catching up (default 0)                                                                                                                |
-| `recurrencetarget`                 | String    | no                               | Subject to publish occurrences on; default the definition's subject without the prefix. Not under the prefix                                                                |
+| Attribute                          | Type      | Required                         | Values                                                                                                                                                                                                                |
+| ---------------------------------- | --------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `recurrenceid`                     | String    | **always**                       | The producer's stable id of the schedule, without `#` or `                                                                                                                                                            | `, and without surrounding whitespace. Only the producer knows how to keep it consistent, so hydra never derives it |
+| `recurrenceaction`                 | String    | no                               | `create` (default), `replace`, `pause`, `resume`, `cancel`, `delete`, `put`, `patch`, `rollback`                                                                                                                      |
+| `recurrencetype`                   | String    | create, replace                  | `cron`, `rrule`, `interval`, `once`                                                                                                                                                                                   |
+| `recurrencerule`                   | String    | create, replace (but `once` now) | Cron or RRULE expression; for `interval` an ISO 8601 duration (`PT30S`); for `once` an RFC 3339 time or an ISO 8601 delay from when the broker received the event (`PT10M`)                                           |
+| `recurrenceoffset`                 | Duration  | no                               | Shift of every occurrence, may be negative: `-PT5M` fires five minutes early                                                                                                                                          |
+| `recurrencejitter`                 | Duration  | no                               | Spreads occurrences over `[0, jitter)` with a fixed shift per schedule, to flatten peaks                                                                                                                              |
+| `recurrencestart`, `recurrenceend` | Timestamp | no                               | RFC 3339 bounds of the nominal occurrences. Without a start, `interval` and RRULE are anchored to when the broker received the event                                                                                  |
+| `recurrencecount`                  | Integer   | no                               | Maximum occurrences; absent or 0 = unlimited                                                                                                                                                                          |
+| `recurrencetimezone`               | String    | no                               | IANA zone (`America/Santiago`); default `UTC`                                                                                                                                                                         |
+| `recurrencemisfire`                | String    | no                               | What to do with occurrences missed while no scheduler ran: `skip`, `run_once` (default), `catch_up`                                                                                                                   |
+| `recurrencepriority`               | Integer   | no                               | Lower first, when several are due or catching up (default 0)                                                                                                                                                          |
+| `recurrencetarget`                 | String    | no                               | Subject to publish occurrences on; default the definition's subject without the prefix. Not under the prefix, and publishable: no wildcards (`*`, `>`), no whitespace or control characters, no empty tokens (`a..b`) |
+| `recurrencerevision`               | Integer   | no, only `rollback`              | The revision whose data a `rollback` restores; default the one before the current                                                                                                                                     |
 
 **Durations** are ISO 8601 with an optional sign: `PT30S`, `PT1H30M`, `P1DT12H`,
 `P2W`, `-PT5M`, `PT0.5S`. Years and months are rejected: their length varies.
@@ -125,6 +128,57 @@ A `recurrence*` attribute not listed here is an error, so a typo
 `pause`, `resume`, `cancel` and `delete` need only `recurrenceaction`,
 `recurrenceid` and the required CloudEvents attributes; their body is ignored.
 
+### Changing only the data
+
+`put`, `patch` and `rollback` change the data of a live schedule (the body its
+occurrences carry) and nothing else: the rule, the progress (occurrences fired,
+next one), the headers and the state (a paused schedule stays paused) are kept.
+They carry no rule attribute: one is an error, so a rule change is never
+silently ignored (send `replace` for that).
+
+| Action     | Body                                                                    | New data                                                                                                                                 |
+| ---------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `put`      | The new data                                                            | The body, byte for byte                                                                                                                  |
+| `patch`    | A JSON Merge Patch ([RFC 7386](https://www.rfc-editor.org/rfc/rfc7386)) | The stored data with the patch merged: members replaced, `null` removes one. Both must be JSON; the result is re-encoded, members sorted |
+| `rollback` | Ignored                                                                 | The data of revision `recurrencerevision`, or of the one before the current                                                              |
+
+The body of a `create`, `replace` or `put` is opaque: any format, any bytes.
+`patch` is the one action that reads data, so both its body and the stored
+data must be JSON; a patch of data in another format is discarded (convert
+with a `put` first). Its result is always JSON, so a schedule whose data is
+protobuf can never be patched by accident.
+
+The size has two bounds, and the effective one is the tighter: the broker's
+(`max_payload`, 1 MiB by default on NATS) and the scheduler's own `MAX_DATA`
+(1 MiB by default, in-process and transport-independent). A body over the
+scheduler's bound is discarded (term), never stored. Keep `MAX_DATA` at or
+under the broker's limit: a stored body that the broker would reject on
+publish would leave its schedule retrying forever.
+
+Each change archives the current revision as `<subject>|<recurrenceid>#<n>` and
+makes revision n+1, as `replace` does, so any revision is a `rollback` away
+while it is kept. Retention, whichever runs out first: `HISTORY_TTL` (7 days by
+default) deletes old records by age, and `HISTORY_REVISIONS` (3 by default)
+keeps only the newest 3 archived revisions of each schedule, so history is
+bounded even under constant change. A rollback to a revision past the retention
+is discarded (`revision not found`). A rollback does not undo history: it is a
+new revision with old data, like `git revert`. A change that leaves the data as
+it is (a `put` of the same body, a `patch` already applied) makes no revision.
+
+When it applies: occurrences published after the change carry the new data and
+the new `hydrarevision`, those already published stay as they were. hydra holds
+no more than the next occurrence of a schedule, built when it is due, so there
+is nothing in between to rewrite.
+
+Two changes of one schedule apply in the order the stream stored them; one
+older than the stored change is ignored. Send the patches of a schedule from one
+producer, in order, or merge them in one: a patch never reapplies over a newer
+one.
+
+A change of a finished or cancelled schedule, a `patch` of data that is not
+JSON, or a `rollback` to a revision not kept is discarded (term). One for an
+id not found yet is redelivered for 30 s, as `pause` is.
+
 "The same definition" is recognised by a fingerprint of the recurrence
 attributes (but the action), `type`, `source`, `datacontenttype`, the target
 subject and the body. Event ids, times and traces are left out, so a retry with
@@ -146,6 +200,10 @@ nats pub schedule.notification.billing \
 nats pub schedule.notification.billing \
   -H ce-specversion:1.0 -H ce-id:01JD0K9A11 -H ce-source:/billing -H ce-type:com.acme.charge.due \
   -H ce-recurrenceid:sub-9 -H ce-recurrenceaction:pause ''
+
+nats pub schedule.notification.billing \
+  -H ce-specversion:1.0 -H ce-id:01JD0KB7C4 -H ce-source:/billing -H ce-type:com.acme.charge.due \
+  -H ce-recurrenceid:sub-9 -H ce-recurrenceaction:rollback -H ce-recurrencerevision:1 ''
 ```
 
 ## Occurrences (published by hydra-scheduler)
@@ -170,15 +228,16 @@ subjects. They should handle occurrences idempotently, keyed by `id`; the
 
 ## What hydra-scheduler does with each message
 
-| Message                                                                                                                                                               | Action                                                                   | Log                                    | Metric                                           |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------- | ------------------------------------------------ |
-| No `ce-recurrence*` header (any other event, an occurrence published under the prefix by hand, or a structured-mode event: its attributes are in the body)            | ack, ignore                                                              | `debug`                                | `hydra_messages_ignored_total`                   |
-| Outside the prefix, `recurrencetarget` under it, recurrence headers with a structured-mode content type, missing required attribute, unknown `recurrence*`, bad value | term (not redelivered)                                                   | `warn` with the reason                 | `hydra_definitions_total{result="invalid"}`      |
-| `create` for a live schedule with another definition                                                                                                                  | term                                                                     | `warn`                                 | `hydra_definitions_total{result="conflict"}`     |
-| `pause`/`resume` for an unknown id                                                                                                                                    | redelivered for 30 s (its create may be processing elsewhere), then term | `debug` while redelivered, then `warn` | `hydra_definitions_total{result="unknown"}`      |
-| Older than the stored change (when the stream stored it)                                                                                                              | ack, ignore                                                              | `debug`                                | `hydra_definitions_total{result="stale"}`        |
-| Valid                                                                                                                                                                 | stored, then ack                                                         | `debug`                                | `hydra_definitions_total` by result              |
-| The store fails                                                                                                                                                       | redelivered                                                              | `error`, once per batch                | `hydra_store_errors_total{component="consumer"}` |
+| Message                                                                                                                                                                                       | Action                                                                   | Log                                    | Metric                                           |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------- | ------------------------------------------------ |
+| No `ce-recurrence*` header (any other event, an occurrence published under the prefix by hand, or a structured-mode event: its attributes are in the body)                                    | ack, ignore                                                              | `debug`                                | `hydra_messages_ignored_total`                   |
+| Outside the prefix, `recurrencetarget` under it, recurrence headers with a structured-mode content type, missing required attribute, unknown `recurrence*`, bad value, a body over `MAX_DATA` | term (not redelivered)                                                   | `warn` with the reason                 | `hydra_definitions_total{result="invalid"}`      |
+| `create` for a live schedule with another definition                                                                                                                                          | term                                                                     | `warn`                                 | `hydra_definitions_total{result="conflict"}`     |
+| `pause`/`resume`/`put`/`patch`/`rollback` for an unknown id                                                                                                                                   | redelivered for 30 s (its create may be processing elsewhere), then term | `debug` while redelivered, then `warn` | `hydra_definitions_total{result="unknown"}`      |
+| `put`/`patch`/`rollback` of an ended schedule, `rollback` to a revision not kept                                                                                                              | term                                                                     | `warn` with the reason                 | `hydra_definitions_total{result="invalid"}`      |
+| Older than the stored change (when the stream stored it)                                                                                                                                      | ack, ignore                                                              | `debug`                                | `hydra_definitions_total{result="stale"}`        |
+| Valid                                                                                                                                                                                         | stored, then ack                                                         | `debug`                                | `hydra_definitions_total` by result              |
+| The store fails                                                                                                                                                                               | redelivered                                                              | `error`, once per batch                | `hydra_store_errors_total{component="consumer"}` |
 
 Definitions are stored in batches: a message is acknowledged only after the
 batch holding it is durable in the store, so an acknowledged definition is

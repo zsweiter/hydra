@@ -112,6 +112,9 @@ func TestSDKDefinitionRoundTrip(t *testing.T) {
 	b, pub := newBridge(t)
 
 	def := definition("evt-1")
+	// A binary body (here protobuf): the scheduler stores and
+	// republishes it byte for byte without reading it, and the
+	// SDK encodes and decodes it as-is.
 	body := []byte{0x0a, 0x05, 's', 'u', 'b', '-', '9', 0x10, 0xc6, 0x0f}
 	if err := def.SetData("application/x-protobuf", body); err != nil {
 		t.Fatal(err)

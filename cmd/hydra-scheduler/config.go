@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/zsweiter/hydra/bridge"
 	"github.com/zsweiter/hydra/contract"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
@@ -19,6 +20,7 @@ type config struct {
 	broker          brokerConfig
 	store           string
 	syncInterval    time.Duration
+	maxData         int
 	adminAddr       string
 	catchUpBatch    int
 	window          time.Duration
@@ -26,6 +28,7 @@ type config struct {
 	fireBatch       int
 	concurrency     int
 	historyTTL      time.Duration
+	historyRevisions int
 	shutdownTimeout time.Duration
 	pprofAddr       string
 }
@@ -90,6 +93,7 @@ func loadConfig() (config, error) {
 		{"WINDOW_LIMIT", "10000", &cfg.windowLimit},
 		{"FIRE_BATCH", "512", &cfg.fireBatch},
 		{"CLAIM_CONCURRENCY", defaultConcurrency, &cfg.concurrency},
+		{"MAX_DATA", fmt.Sprint(bridge.DefaultMaxData), &cfg.maxData},
 	}
 	for _, v := range ints {
 		if *v.dst, err = strconv.Atoi(env(v.name, v.fallback)); err != nil || *v.dst <= 0 {
@@ -113,6 +117,10 @@ func loadConfig() (config, error) {
 			return cfg, fmt.Errorf("%s must be a non-negative ISO 8601 duration (e.g. PT5S, P7D)", v.name)
 		}
 		*v.dst = d
+	}
+	// 0 keeps every archived revision.
+	if cfg.historyRevisions, err = strconv.Atoi(env("HISTORY_REVISIONS", "3")); err != nil || cfg.historyRevisions < 0 {
+		return cfg, fmt.Errorf("HISTORY_REVISIONS must be a non-negative integer")
 	}
 	cfg.broker.drain = cfg.shutdownTimeout
 

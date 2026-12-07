@@ -2,13 +2,12 @@ package bridge
 
 import (
 	"fmt"
-
-	"github.com/zsweiter/hydra/contract"
-	"github.com/zsweiter/hydra/domain"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/zsweiter/hydra/contract"
+	"github.com/zsweiter/hydra/domain"
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/scheduling"
 )
@@ -53,13 +52,7 @@ func (t *txn) changeState(it item, st *keyState, trace string) Result {
 			st.cur = tombstone(it, cur, trace, action, b.now())
 			return t.done(it, st, effect{name: action, trace: trace})
 		}
-		if !it.msg.Time.IsZero() && b.now().Sub(it.msg.Time) < unknownGrace {
-			b.log.Debug("schedule not found yet, redelivering", logger.Fields{"id": it.key, "action": action})
-			return Result{Outcome: Retry, Err: fmt.Errorf("%s %s: schedule not found yet", action, it.key)}
-		}
-		b.metrics.DefinitionsUnknown.Add(1)
-		b.log.Warn("discarding change of unknown schedule", logger.Fields{"id": it.key, "action": action})
-		return Result{Outcome: Discard, Err: fmt.Errorf("%w %s (%s)", ErrUnknownSchedule, it.key, action)}
+		return b.unknown(it)
 	}
 
 	next := clone(cur)
@@ -93,6 +86,21 @@ func (t *txn) changeState(it item, st *keyState, trace string) Result {
 	next.Metadata[metaStateAt] = b.now().UTC().Format(time.RFC3339Nano)
 	st.cur = next
 	return t.done(it, st, effect{name: action, trace: trace})
+}
+
+// unknown is the result of a change of a schedule not found:
+// redelivered for a while, as another instance may be
+// processing the create sent just before it, then discarded.
+func (b *Bridge) unknown(it item) Result {
+	action := it.def.Action
+	if !it.msg.Time.IsZero() && b.now().Sub(it.msg.Time) < unknownGrace {
+		b.log.Debug("schedule not found yet, redelivering", logger.Fields{"id": it.key, "action": action})
+		return Result{Outcome: Retry, Err: fmt.Errorf("%s %s: schedule not found yet", action, it.key)}
+	}
+
+	b.metrics.DefinitionsUnknown.Add(1)
+	b.log.Warn("discarding change of unknown schedule", logger.Fields{"id": it.key, "action": action})
+	return Result{Outcome: Discard, Err: fmt.Errorf("%w %s (%s)", ErrUnknownSchedule, it.key, action)}
 }
 
 // tombstone is a cancelled record without rule or payload: its

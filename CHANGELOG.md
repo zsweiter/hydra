@@ -7,6 +7,201 @@ broker: `cmd/hydra-scheduler`, `bridge`, `broker/nats`) and the
 **self-hosted queue** (package `hydra`: queues, schedules and
 worker pools).
 
+## 0.2.6
+
+Schedules that change without touching their rule, bounded
+history, and a schema that only carries what the binary uses.
+
+### Added
+
+- hydra-scheduler: three actions change only the data of a
+  schedule (the body its occurrences carry). The rule,
+  progress, headers and state stay as they were:
+    - `put` replaces the data with the message's body;
+    - `patch` merges a JSON Merge Patch (RFC 7386) into it, the
+      only time hydra reads a body (the patch itself must be
+      JSON, on both sides; a patch that is not an object
+      replaces the data whole, as RFC 7386 defines);
+    - `rollback` restores the data of revision
+      `recurrencerevision` (new attribute), by default the one
+      before the current.
+
+    Each change archives the current revision and makes a new
+    one, as `replace` does. A rollback is a new revision too,
+    like `git revert`. Occurrences published afterwards carry the
+    new data and `hydrarevision`.
+
+    Rejected (term):
+    - rule attributes on a data change (send `replace` to change
+      the rule);
+    - changes to a finished or cancelled schedule;
+    - a patch of data that is not JSON;
+    - a rollback to a revision no longer kept.
+
+    The metric is `hydra_definitions_total{result="data_changed"}`,
+    and `hydra-scheduler schedule` shows `data_action` and
+    `restored`.
+
+- Queue: `ChangeScheduleData` does the same for queue schedules
+  (`DataPut`, `DataPatch`, `DataRollback`), with two policies:
+    - `ApplyNext` (default): only occurrences generated afterwards
+      carry the new data;
+    - `ApplyInstant`: also rewrites the jobs already generated
+      that no worker has taken, and stops the jobs running with
+      the old data:
+        - **Signal:** the job's context is cancelled with cause
+          `hydra.ErrJobDataChanged`.
+        - **Handler returns an error:** the job is released and runs
+          again with the new data, without counting an attempt.
+        - **Handler ignores the context and succeeds:** the job
+          completes, recorded with the data it actually ran with.
+        - **Latency:** jobs on the instance making the change stop at
+          once, those claimed but not started there never start, and
+          those on other instances stop at their next lease extension
+          (every `LeaseTTL/3`). Nothing is added for this, not even
+          pub/sub.
+        - **Result:** `DataChangeResult.Interrupted` counts the jobs
+          told to stop; one on another instance that completes first
+          stays completed.
+
+    Revisions are archived as `<id>#<n>`, and `hydra.revision` in
+    the metadata reaches every job. Without a `Version`, the last
+    change written wins across instances; once a schedule has a
+    `Version`, data changes must carry one too.
+
+- Storage: optional `storage.PendingJobDataUpdater`, which
+  rewrites a schedule's pending jobs, and optional
+  `storage.RunningJobInterrupter` (`InterruptRunningJobs`,
+  `ReleaseJob`), with `storage.ErrInterrupted` returned by
+  `ExtendLease`. SQLite, PostgreSQL, Redis and memory implement
+  both, atomically with job claims, and the `storagetest`
+  conformance suite covers them.
+    - **Where the data lives:** the job record keeps the data the
+      job runs with, and the lease holds the new one. Every way
+      back to pending (release, retry, orphan recovery) moves the
+      new data into the record. An ack or a dead letter keeps the
+      data the job ran with and drops the new one. A second change
+      replaces the new data, and a change back to the running data
+      clears it.
+    - **Cost:** claim and ack are the same SQL as before. Redis
+      adds one `HDEL` per job to the ack transaction, in the same
+      round trip (not benchmarked). With PostgreSQL, interleaved
+      A/B runs of `ClaimAck` and `ClaimAckBatch10` (sync and
+      relaxed commit) land between −10% and +9%, within noise. An
+      earlier draft restored the data on ack and cost +60% there,
+      so it was dropped.
+    - **Schema:** SQLite and PostgreSQL get two columns on
+      `ha_leases` (`interrupted`, `next_data`), added on start.
+      PostgreSQL schema version 3. Redis keeps a `next_data`
+      field in the job hash; the three Lua scripts that put a job
+      back to pending share one `apply_next_data` function.
+    - **Naming:** "interrupt" names this, so it does not mix with
+      "superseded", which keeps meaning an archived revision
+      (`bridge.superseded_by`, `hydra.superseded_at`).
+- hydra-scheduler: bounded history. `HISTORY_REVISIONS` (3 by
+  default) keeps only the newest archived revisions of each
+  schedule, next to `HISTORY_TTL` (whichever runs out first), so
+  a schedule under constant change cannot grow history without
+  bound. A rollback to a revision past the retention is
+  discarded with a clear error.
+- hydra-scheduler: `MAX_DATA` (1 MiB by default, the NATS
+  `max_payload` default). A definition whose body is bigger is
+  discarded (term), never stored: the broker bounds what
+  reaches it, and this bound makes the bridge itself safe with
+  any transport, and guarantees a stored body is publishable
+  back as an occurrence. Keep it at or under the broker's
+  limit.
+- hydra-scheduler: the schema carries only what the binary
+  uses. Built with the `hydra_scheduler` tag (the Makefile and
+  the image add it), SQLite and PostgreSQL create only
+  `ha_schedules`, `ha_jobs`, `ha_leases` and `ha_instances` —
+  no `ha_paused_queues` or `ha_dead_letters`, which belong to
+  the embedded library's worker pool. A database created this
+  way is completed by the first full build that opens it; in
+  scheduler-only builds, an exhausted outbox job retries
+  forever instead of dead-lettering. Redis needs nothing: its
+  keys only exist when written.
+- Producer SDKs (`sdks/`), one self-contained file per
+  language, to copy into a project: `sdks/go/hydra.go` (Go, on
+  `nats.go`) and `sdks/typescript/hydra.ts` (TypeScript, zero
+  dependencies). The API is the embedded hydra library's
+  producer over the broker, based on it: `UpsertSchedule`
+  (idempotent by id), `ChangeScheduleData` (the embedded
+  `DataChange`, with the `DataPut`/`DataPatch`/`DataRollback`
+  ops), and `UpdateScheduleState` (`StateActive`, `StatePaused`,
+  `StateCancelled`, `StateDeleted`), with the same types
+  (`QueueName`, `ScheduleRule`, `CronRule`, `IntervalRule`,
+  `OnceRule`, `RRuleRule`, `MisfirePolicy`). Everything
+  validates with the scheduler's own rules before publishing.
+  Examples: a subscription payments system (producer and
+  consumer) in `sdks/go/example`.
+- Adversarial test suite (`tests/fuzz`): fuzzing, stress,
+  edge-case and security tests, in one module outside every
+  package. It found and fixed three bugs (below), and keeps the
+  regressions pinned (`tests/fuzz/README.md`).
+
+### Changed
+
+- Worker pool: a job generated by a schedule now gets a
+  cancellable context (+~300 ns and 2 allocations per job in
+  `BenchmarkProcessJob`, against the store round trips of every
+  claim and ack). Jobs submitted directly are unchanged.
+- `recurrenceid` must not contain `|` or surrounding
+  whitespace (as it already did not contain `#`), and
+  `recurrencetarget` must be a publishable subject: no
+  wildcards (`*`, `>`), no whitespace or control characters, no
+  empty tokens (`a..b`), and never under the definitions
+  prefix. A target the broker would reject used to become a
+  poison schedule: it fired, the publish failed, and the
+  schedule retried forever without advancing.
+
+### Fixed
+
+- hydra-scheduler: an RRULE without `recurrencestart` lost its
+  first occurrence when that occurrence fell on the message
+  time, which is the case for any rule that does not fix the
+  day or hour (`FREQ=MONTHLY;COUNT=12`, `FREQ=DAILY;COUNT=5`).
+  COUNT still counted the lost occurrence, so a twelve-charge
+  monthly subscription charged eleven times, and
+  `FREQ=SECONDLY;COUNT=3` fired once or twice. Two causes:
+    - The first occurrence was looked for strictly after the
+      moment the definition was processed, a few milliseconds
+      after the message. It is now looked for from the message
+      time. If processing comes late (hydra down, a backlog),
+      that occurrence is past due and the misfire policy decides
+      on it, as for any occurrence missed while down.
+    - RRULE counts in whole seconds, so the occurrence fell on
+      the message time cut to the second, which comes before the
+      start bound when the message time has a fraction. The
+      anchor of an RRULE is now cut to the second.
+
+    Rules that fix the day and hour (`BYMONTHDAY=5;BYHOUR=9`)
+    and those with an explicit `recurrencestart` were not
+    affected and behave the same: with a start in the past,
+    occurrences before now are still not replayed.
+
+- The schedule key (subject + id) was ambiguous: the pairs
+  `("a|b","c")` and `("a","b|c")` shared one key, and the id
+  was trimmed, so `" id "` collided with `"id"` — one producer
+  could shadow another's schedule. The key is now injective for
+  what the contract accepts.
+- `domain.ID` did not round trip: `String`/`MarshalJSON` emit
+  32-char hex, but `Parse`/`Scan`/`UnmarshalJSON` only accepted
+  the 26-char canonical form. Both forms are accepted now, and
+  the persisted format is unchanged.
+- An occurrence whose delivery was being retried (broker down)
+  kept the data it was built with, even after the schedule was
+  saved again on another instance. A retry now delivers the
+  data currently stored.
+- Redis: `ExtendLease` reported "lease not found" when the
+  extension landed on the same millisecond as the current
+  expiry (`ZADD XX CH` counts no change). It now reads the
+  lease back.
+- The RRULE first-run test (this release) failed on a loaded
+  machine: the first occurrence can be over a second in the
+  past once the anchor is cut to the second, and the default
+  misfire policy treated it as missed. The test uses `catch_up`.
+
 ## 0.2.5
 
 hydra-scheduler configuration independent of the broker, and
@@ -19,20 +214,26 @@ a graceful shutdown that finishes the work under way.
   broker, and each transport's own, prefixed with its name.
   The scheme of `BROKER_URL` picks the transport and is written
   once: `BROKER_URL=nats://n1:4222,n2:4222`. Renamed, the old
+- The configuration has two layers, like the transports of a
+  NestJS microservice: settings that mean the same on every
+  broker, and each transport's own, prefixed with its name.
+  The scheme of `BROKER_URL` picks the transport and is written
+  once: `BROKER_URL=nats://n1:4222,n2:4222`. Renamed, the old
   names still working with a warning:
 
-  | Now                   | Was              |
-  | --------------------- | ---------------- |
-  | `BROKER_URL`          | `NATS_URL`       |
-  | `SCHEDULE_SOURCES`    | `STREAMS`        |
-  | `SCHEDULE_PREFIX`     | `SUBJECT_PREFIX` |
-  | `SCHEDULE_GROUP`      | `CONSUMER`       |
-  | `SCHEDULE_START_FROM` | `DELIVER`        |
-  | `NATS_SUBJECTS`       | `SUBJECTS`       |
+    | Now                   | Was              |
+    | --------------------- | ---------------- |
+    | `BROKER_URL`          | `NATS_URL`       |
+    | `SCHEDULE_SOURCES`    | `STREAMS`        |
+    | `SCHEDULE_PREFIX`     | `SUBJECT_PREFIX` |
+    | `SCHEDULE_GROUP`      | `CONSUMER`       |
+    | `SCHEDULE_START_FROM` | `DELIVER`        |
+    | `NATS_SUBJECTS`       | `SUBJECTS`       |
 
-  So do the `HYDRA_` names of 0.2.3. `SCHEDULE_START_FROM` now
-  rejects values other than `new` and `all` (`DELIVER` took
-  anything but `all` as `new`).
+    So do the `HYDRA_` names of 0.2.3. `SCHEDULE_START_FROM` now
+    rejects values other than `new` and `all` (`DELIVER` took
+    anything but `all` as `new`).
+
 - The NATS adapter sits behind a transport interface in
   `cmd/hydra-scheduler`, registered like the stores, so Kafka,
   RabbitMQ or Redis Streams can be added without touching the
@@ -88,9 +289,9 @@ hydra-scheduler settings without prefix, and a `probe` command.
   delivery stalled. It used to mean the process was alive,
   which is now `/livez`. A Kubernetes liveness probe on
   `/healthz` should move to `/livez` (or `hydra-scheduler
-  probe -live`), or it would restart the pod while NATS is down.
+probe -live`), or it would restart the pod while NATS is down.
 - The image's `HEALTHCHECK` runs `hydra-scheduler probe
-  -healthy`: `depends_on: condition: service_healthy` waits
+-healthy`: `depends_on: condition: service_healthy` waits
   until the scheduler consumes and delivers.
 
 ### Added
@@ -257,12 +458,12 @@ where noted under Fixed.
   rule started long ago no longer walks every occurrence since
   its start. `Next`, same machine, before → after:
 
-  | Rule                     | 0.2.0   | 0.2.1  |
-  |--------------------------|---------|--------|
-  | `FREQ=DAILY`, 1 year old | 68 µs   | 1.9 µs |
-  | `FREQ=HOURLY`, 1 year    | 2.4 ms  | 2.4 µs |
-  | `FREQ=MINUTELY`, 30 days | 12.6 ms | 2.5 µs |
-  | `FREQ=SECONDLY`, 1 day   | 19.2 ms | 2.6 µs |
+    | Rule                     | 0.2.0   | 0.2.1  |
+    | ------------------------ | ------- | ------ |
+    | `FREQ=DAILY`, 1 year old | 68 µs   | 1.9 µs |
+    | `FREQ=HOURLY`, 1 year    | 2.4 ms  | 2.4 µs |
+    | `FREQ=MINUTELY`, 30 days | 12.6 ms | 2.5 µs |
+    | `FREQ=SECONDLY`, 1 day   | 19.2 ms | 2.6 µs |
 
 - Compiled cron and RRULE rules are cached and shared.
 - Schedule changes reach the scheduler with the schedule as

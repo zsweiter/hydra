@@ -123,6 +123,7 @@ func TestRepublishesBodyAndHeadersUntouched(t *testing.T) {
 	m.Data = body
 	m.Header["X-Tenant"] = []string{"acme"}
 	m.Header["ce-traceparent"] = []string{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
+	m.Header["content-type"] = []string{"application/x-protobuf"}
 	h.ok(t, m)
 
 	msgs := h.pub.waitFor(t, 2, 2*time.Second)
@@ -132,7 +133,7 @@ func TestRepublishesBodyAndHeadersUntouched(t *testing.T) {
 			t.Fatalf("occurrence %s %x, want the same subject and body", o.Subject, o.Data)
 		}
 		if o.Header.Get("X-Tenant") != "acme" || attrs["type"] != "com.acme.reminder" || attrs["source"] != "/tests" ||
-			attrs["datacontenttype"] != "application/octet-stream" {
+			attrs["datacontenttype"] != "application/x-protobuf" {
 			t.Fatalf("headers not kept: %v", o.Header)
 		}
 		if attrs["traceparent"] != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {

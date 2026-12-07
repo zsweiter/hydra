@@ -25,8 +25,29 @@ import (
 // Factory returns an empty storage for one test.
 type Factory func(t *testing.T) storage.Storage
 
+// Option shapes what Run checks.
+type Option func(*runOptions)
+
+type runOptions struct {
+	deadLetters bool
+}
+
+// SkipDeadLettersIf leaves out the dead-letter conformance when
+// skip is true: those tables belong to the embedded library's
+// worker pool, and a build without them (the hydra_scheduler
+// tag) cannot pass those tests. Pass your build's flavor:
+//
+//	storagetest.Run(t, newStore, storagetest.SkipDeadLettersIf(schedulerOnly))
+func SkipDeadLettersIf(skip bool) Option {
+	return func(o *runOptions) { o.deadLetters = !skip }
+}
+
 // Run runs every conformance test against stores from newStore.
-func Run(t *testing.T, newStore Factory) {
+func Run(t *testing.T, newStore Factory, opts ...Option) {
+	o := runOptions{deadLetters: true}
+	for _, opt := range opts {
+		opt(&o)
+	}
 	t.Run("LoadDueSchedules", func(t *testing.T) { testLoadDue(t, newStore(t)) })
 	t.Run("LoadDueSchedulesAfter", func(t *testing.T) { testLoadDueAfter(t, newStore(t)) })
 	t.Run("LoadDueSchedulesChangedSince", func(t *testing.T) { testLoadDueChangedSince(t, newStore(t)) })
@@ -41,8 +62,13 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("PurgeHistory", func(t *testing.T) { testPurgeHistory(t, newStore(t)) })
 	t.Run("ArchivedIsHistory", func(t *testing.T) { testArchived(t, newStore(t)) })
 	t.Run("Heartbeat", func(t *testing.T) { testHeartbeat(t, newStore(t)) })
-	t.Run("DeadLetterPayload", func(t *testing.T) { testDeadLetterPayload(t, newStore(t)) })
-	t.Run("DeadLetterAgain", func(t *testing.T) { testDeadLetterAgain(t, newStore(t)) })
+	if o.deadLetters {
+		t.Run("DeadLetterPayload", func(t *testing.T) { testDeadLetterPayload(t, newStore(t)) })
+		t.Run("DeadLetterAgain", func(t *testing.T) { testDeadLetterAgain(t, newStore(t)) })
+	}
+	t.Run("UpdatePendingJobData", func(t *testing.T) { testUpdatePendingJobData(t, newStore(t)) })
+	t.Run("InterruptRunningJobs", func(t *testing.T) { testInterrupt(t, newStore(t)) })
+	t.Run("InterruptedLeaseEnds", func(t *testing.T) { testInterruptedLeaseEnds(t, newStore(t)) })
 }
 
 func ids(schedules []*domain.JobSchedule) []string {
@@ -786,5 +812,214 @@ func testDeadLetterAgain(t *testing.T, s storage.Storage) {
 	}
 	if len(dls) != 1 || dls[0].ID != "j1" || string(dls[0].Payload) != `{"order":42}` {
 		t.Fatalf("dead letters = %+v, want j1 once with its payload", dls)
+	}
+}
+
+// A data change applied at once rewrites the jobs of the
+// schedule no worker has taken: ready or waiting, not running
+// or ended, nor those of other schedules.
+func testUpdatePendingJobData(t *testing.T, s storage.Storage) {
+	u, ok := s.(storage.PendingJobDataUpdater)
+	if !ok {
+		t.Skip("store does not implement storage.PendingJobDataUpdater")
+	}
+	ctx := context.Background()
+	for _, id := range []string{"run", "done"} {
+		if err := s.SaveJob(ctx, job(id, "sch")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if leased, err := s.ClaimJobs(ctx, "q", "w", 2, time.Minute); err != nil || len(leased) != 2 {
+		t.Fatalf("claimed %d, %v", len(leased), err)
+	}
+	if err := s.AckJobs(ctx, []string{"done"}); err != nil {
+		t.Fatal(err)
+	}
+	later := job("later", "sch")
+	later.RunAt = time.Now().Add(time.Hour)
+	for _, j := range []*domain.Job{job("ready", "sch"), later, job("other", "sch2")} {
+		if err := s.SaveJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := u.UpdatePendingJobData(ctx, "sch", []byte("new"))
+	if err != nil || n != 2 {
+		t.Fatalf("updated %d, %v; want the ready and the waiting job", n, err)
+	}
+
+	want := map[string]string{"run": "d", "done": "d", "ready": "new", "later": "new"}
+	jobs, err := s.ListJobs(ctx, storage.JobQuery{ScheduleID: "sch"})
+	if err != nil || len(jobs) != len(want) {
+		t.Fatalf("listed %d jobs, %v", len(jobs), err)
+	}
+	for _, j := range jobs {
+		if string(j.Data) != want[j.ID] {
+			t.Errorf("job %s data %q, want %q", j.ID, j.Data, want[j.ID])
+		}
+	}
+	if other, _ := s.ListJobs(ctx, storage.JobQuery{ScheduleID: "sch2"}); len(other) != 1 || string(other[0].Data) != "d" {
+		t.Fatalf("job of another schedule changed: %v", other)
+	}
+
+	leased, err := s.ClaimJobs(ctx, "q", "w", 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range leased {
+		if l.Job.ID == "ready" && string(l.Job.Data) != "new" {
+			t.Fatalf("claimed with data %q, want the new data", l.Job.Data)
+		}
+	}
+}
+
+func claimAll(t *testing.T, s storage.Storage, want int) map[string]*domain.Job {
+	t.Helper()
+	leased, err := s.ClaimJobs(context.Background(), "q", "w", 100, time.Minute)
+	if err != nil || (want >= 0 && len(leased) != want) {
+		t.Fatalf("claimed %d, %v; want %d", len(leased), err, want)
+	}
+	byID := make(map[string]*domain.Job, len(leased))
+	for _, l := range leased {
+		byID[l.Job.ID] = l.Job
+	}
+	return byID
+}
+
+func jobData(t *testing.T, s storage.Storage, schedule, id string) (string, domain.JobStatus) {
+	t.Helper()
+	jobs, err := s.ListJobs(context.Background(), storage.JobQuery{ScheduleID: schedule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		if j.ID == id {
+			return string(j.Data), j.Status
+		}
+	}
+	t.Fatalf("job %s not found", id)
+	return "", 0
+}
+
+// Interrupting gives new data to the running jobs of a schedule
+// whose data differs; their lease reports it, and acking one
+// records the data it ran with.
+func testInterrupt(t *testing.T, s storage.Storage) {
+	sup, ok := s.(storage.RunningJobInterrupter)
+	if !ok {
+		t.Skip("store does not implement storage.RunningJobInterrupter")
+	}
+	ctx := context.Background()
+	same := job("same", "sch")
+	same.Data = []byte("new")
+	for _, j := range []*domain.Job{job("run", "sch"), same, job("other", "sch2")} {
+		if err := s.SaveJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimAll(t, s, 3)
+	waiting := job("waiting", "sch")
+	if err := s.SaveJob(ctx, waiting); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := sup.InterruptRunningJobs(ctx, "sch", []byte("new"))
+	if err != nil || fmt.Sprint(ids) != "[run]" {
+		t.Fatalf("interrupted %v, %v; want [run]: same has the data, other is another schedule's, waiting is not running", ids, err)
+	}
+	if err := s.ExtendLease(ctx, "run", time.Minute); !errors.Is(err, storage.ErrInterrupted) {
+		t.Fatalf("extend run: %v, want ErrInterrupted", err)
+	}
+	for _, id := range []string{"same", "other"} {
+		if err := s.ExtendLease(ctx, id, time.Minute); err != nil {
+			t.Fatalf("extend %s: %v", id, err)
+		}
+	}
+	if d, _ := jobData(t, s, "sch", "run"); d != "d" {
+		t.Fatalf("run recorded with %q while it runs, want the data it runs with", d)
+	}
+	if d, _ := jobData(t, s, "sch", "waiting"); d != "d" {
+		t.Fatalf("waiting job changed: %q", d)
+	}
+
+	// Another change: both differ now.
+	ids, err = sup.InterruptRunningJobs(ctx, "sch", []byte("newer"))
+	sort.Strings(ids)
+	if err != nil || fmt.Sprint(ids) != "[run same]" {
+		t.Fatalf("interrupted %v, %v; want [run same]", ids, err)
+	}
+	// Back to what run runs with: nothing to run again for it.
+	ids, err = sup.InterruptRunningJobs(ctx, "sch", []byte("d"))
+	if err != nil || fmt.Sprint(ids) != "[same]" {
+		t.Fatalf("interrupted %v, %v; want [same]", ids, err)
+	}
+	if err := s.ExtendLease(ctx, "run", time.Minute); err != nil {
+		t.Fatalf("extend run given back its data: %v", err)
+	}
+
+	if err := s.AckJobs(ctx, []string{"run", "same"}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"run": "d", "same": "new"} {
+		if d, st := jobData(t, s, "sch", id); d != want || st != domain.StatusCompleted {
+			t.Errorf("%s completed with %q (%v), want the data it ran with, %q", id, d, st, want)
+		}
+	}
+}
+
+func testInterruptedLeaseEnds(t *testing.T, s storage.Storage) {
+	sup, ok := s.(storage.RunningJobInterrupter)
+	if !ok {
+		t.Skip("store does not implement storage.RunningJobInterrupter")
+	}
+	ctx := context.Background()
+	for _, id := range []string{"rel", "fail", "orph"} {
+		if err := s.SaveJob(ctx, job(id, "sch")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running := claimAll(t, s, 3)
+	if _, err := sup.InterruptRunningJobs(ctx, "sch", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Released: pending at once, no attempt counted.
+	if err := sup.ReleaseJob(ctx, "rel"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.ReleaseJob(ctx, "rel"); err == nil {
+		t.Fatal("releasing a job not processing succeeded")
+	}
+	// Failed: retried with the new data.
+	if res, err := s.FailJob(ctx, running["fail"], errors.New("boom")); err != nil || res.Action != storage.FailActionRetry {
+		t.Fatalf("fail: %+v, %v", res, err)
+	}
+	if d, st := jobData(t, s, "sch", "fail"); d != "new" || st != domain.StatusPending {
+		t.Fatalf("failed job %q (%v), want pending with the new data", d, st)
+	}
+	// Orphaned: recovered with the new data.
+	if n, err := s.RecoverOrphaned(ctx, time.Now().Add(2*time.Minute)); err != nil || n != 1 {
+		t.Fatalf("recovered %d, %v; want the orphan", n, err)
+	}
+
+	// The failed job may be claimed too, by stores not holding
+	// retries back until due.
+	again := claimAll(t, s, -1)
+	for _, id := range []string{"rel", "orph"} {
+		j := again[id]
+		if j == nil || string(j.Data) != "new" || j.Attempts != 0 {
+			t.Fatalf("%s claimed again as %+v, want the new data and no attempt", id, j)
+		}
+		if err := s.ExtendLease(ctx, id, time.Minute); err != nil {
+			t.Fatalf("extend %s claimed again: %v, want a lease of its own", id, err)
+		}
+	}
+	if err := s.AckJobs(ctx, []string{"rel", "orph"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"rel", "orph"} {
+		if d, _ := jobData(t, s, "sch", id); d != "new" {
+			t.Errorf("%s completed with %q, want the new data it ran with", id, d)
+		}
 	}
 }

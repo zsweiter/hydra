@@ -355,3 +355,51 @@ func DeleteSchedules(ctx context.Context, store ScheduleStore, ids []string) err
 type ClaimConcurrencyLimiter interface {
 	MaxClaimConcurrency() int
 }
+
+// PendingJobDataUpdater is implemented by stores that can
+// rewrite the data of the jobs a schedule generated that no
+// worker has taken yet: pending, including those waiting to be
+// retried, but not those being processed or ended. It returns
+// how many it rewrote. The queue uses it to apply a data change
+// of a schedule at once (hydra.ApplyInstant).
+//
+// A job claimed while the call runs keeps the data it was
+// claimed with: implementations check its status and lease
+// atomically with the write.
+type PendingJobDataUpdater interface {
+	UpdatePendingJobData(ctx context.Context, scheduleID string, data []byte) (int, error)
+}
+
+// ErrInterrupted is returned by ExtendLease, as is or wrapped,
+// for a job whose data changed while it ran (see
+// RunningJobInterrupter). The lease is still extended.
+var ErrInterrupted = errors.New("job interrupted: its data changed while it ran")
+
+// RunningJobInterrupter is implemented by stores that can give
+// new data to the jobs a schedule generated while they are
+// being processed. The queue uses it to stop them and run them
+// again with that data (hydra.ApplyInstant).
+//
+// The lease of a job interrupted keeps the new data; its job
+// record keeps the data it runs with, so reading the job shows
+// that data until it runs again. Then:
+//   - ExtendLease returns ErrInterrupted for it, so the worker
+//     holding it learns at its next extension;
+//   - AckJobs keeps the data recorded: a job that completed
+//     anyway did so with it;
+//   - every way back to pending (ReleaseJob, a FailJob retry,
+//     RecoverOrphaned) moves the new data into the record, and
+//     runs it;
+//   - a dead letter keeps the data that failed.
+//
+// Whatever removes a lease drops the new data it kept.
+type RunningJobInterrupter interface {
+	// InterruptRunningJobs gives data to the jobs of scheduleID
+	// being processed whose data differs, and returns their
+	// IDs.
+	InterruptRunningJobs(ctx context.Context, scheduleID string, data []byte) ([]string, error)
+
+	// ReleaseJob puts a job being processed back as pending, due
+	// now, and releases its lease, without counting an attempt.
+	ReleaseJob(ctx context.Context, jobID string) error
+}

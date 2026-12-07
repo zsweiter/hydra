@@ -220,7 +220,9 @@ import { connect, headers } from "@nats-io/transport-node";
 import { jetstream } from "@nats-io/jetstream";
 import { randomUUID } from "node:crypto";
 
-const nc = await connect({ servers: process.env.NATS_URL ?? "nats://localhost:4222" });
+const nc = await connect({
+	servers: process.env.NATS_URL ?? "nats://localhost:4222",
+});
 const js = jetstream(nc);
 
 // A normal CloudEvent in binary mode: its attributes are headers.
@@ -237,14 +239,25 @@ h.set("ce-recurrenceid", "sub-42");
 h.set("ce-recurrencetype", "rrule");
 // The 5th of every month at 9:00, twelve times: a yearly plan
 // billed monthly.
-h.set("ce-recurrencerule", "FREQ=MONTHLY;BYMONTHDAY=5;BYHOUR=9;BYMINUTE=0;BYSECOND=0;COUNT=12");
+h.set(
+	"ce-recurrencerule",
+	"FREQ=MONTHLY;BYMONTHDAY=5;BYHOUR=9;BYMINUTE=0;BYSECOND=0;COUNT=12",
+);
 h.set("ce-recurrencetimezone", "America/Santiago");
 
 // The body is yours: hydra copies it as is into every occurrence.
-const body = { subscription: "sub-42", customer: "c-7", plan: "pro", amount: 19990, currency: "CLP" };
+const body = {
+	subscription: "sub-42",
+	customer: "c-7",
+	plan: "pro",
+	amount: 19990,
+	currency: "CLP",
+};
 
 // schedule.<destination>: occurrences will go to payments.charge.
-await js.publish("schedule.payments.charge", JSON.stringify(body), { headers: h });
+await js.publish("schedule.payments.charge", JSON.stringify(body), {
+	headers: h,
+});
 console.log("scheduled sub-42");
 await nc.close();
 ```
@@ -281,8 +294,9 @@ To see it within seconds instead, set `ce-recurrencetype` to `interval`,
 `ce-recurrencerule` to `PT2S` and `ce-recurrencecount` to `3`.
 
 Publishing a **different** definition with the same id is rejected, so a
-retry never overwrites a schedule by accident. To change the rule or the
-message, publish it with `ce-recurrenceaction: replace`.
+retry never overwrites a schedule by accident. To change the rule, publish it
+with `ce-recurrenceaction: replace`; to change only what it carries, see
+[Changing what it carries](#changing-what-it-carries).
 
 More complete clients, in Go, Rust and Node.js, with a module implementing the
 contract, are in [examples/clients](../examples/clients).
@@ -321,6 +335,7 @@ stateDiagram-v2
     Active --> Paused: pause
     Paused --> Active: resume
     Active --> Active: replace (new version)
+    Active --> Active: put / patch / rollback (new data)
     Active --> Finished: end or count reached
     Active --> Cancelled: cancel
     Paused --> Cancelled: cancel
@@ -332,6 +347,7 @@ stateDiagram-v2
   nothing, so retries are safe.
 - **replace**: a new version of the rule or the message. The old one is kept
   in the history.
+- **put / patch / rollback**: new data only, the rule untouched (below).
 - **pause / resume**: stop and restart the occurrences. On resume it continues
   from now, without sending what it skipped.
 - **cancel / delete**: end it, keeping it in the history (cancel) or
@@ -339,6 +355,52 @@ stateDiagram-v2
 
 The history (finished, cancelled and replaced versions) is kept for 7 days by
 default, and `hydra-scheduler schedules` / `schedule` show it.
+
+### Changing what it carries
+
+The customer of `sub-42` moves to another plan in month four. The rule is
+still right (the 5th at 9:00, twelve times, four already charged); only the
+amount changes. A `patch` changes just that, and the schedule goes on where it
+was:
+
+```js
+const p = headers();
+p.set("ce-specversion", "1.0");
+p.set("ce-id", randomUUID());
+p.set("ce-source", "/billing");
+p.set("ce-type", "com.acme.subscription.charge");
+p.set("ce-recurrenceid", "sub-42");
+p.set("ce-recurrenceaction", "patch");
+// A JSON Merge Patch: only the fields that change; null removes one.
+await js.publish(
+	"schedule.payments.charge",
+	JSON.stringify({ plan: "business", amount: 29990 }),
+	{ headers: p },
+);
+```
+
+From the next charge on, the body is
+`{"amount":29990,"currency":"CLP","customer":"c-7","plan":"business","subscription":"sub-42"}`.
+
+| Action     | What you send                          | The data afterwards                                       |
+| ---------- | -------------------------------------- | --------------------------------------------------------- |
+| `put`      | The whole new body                     | Exactly what you sent                                     |
+| `patch`    | Only the fields that change (JSON)     | The stored body with those fields changed                 |
+| `rollback` | Nothing (`ce-recurrencerevision: <n>`) | The body of version `n`, or of the one before the current |
+
+Each change is a new version and the old one goes to the history, so a mistake
+is one `rollback` away (while the history keeps it, 7 days by default).
+`hydrarevision` on every occurrence tells which version it carried.
+
+What it changes, and what it does not:
+
+- Charges sent from now on carry the new data. Those already sent stay as they
+  were: they are already in the broker, and hydra never holds more than the
+  next one.
+- The rule, the charges counted, the next date, the headers, and a pause stay
+  as they were. To change the rule, use `replace`.
+- Send the changes of a schedule from one place, in order: they apply in the
+  order the broker received them.
 
 ## When something goes wrong
 
@@ -400,7 +462,8 @@ PostgreSQL. SQLite is for a single replica.
   written down in a few round trips, so a peak of a million charges at 9:00
   costs thousands of operations, not millions.
 - **It never reads your messages**: the body is stored and copied as bytes,
-  whatever its format or size.
+  whatever its format or size (a `patch`, which merges JSON, is the only
+  exception).
 - **It sleeps when there is nothing to do**: it wakes up when the next
   occurrence is due or a definition arrives. Replicas sharing a store also
   check it every few seconds, for what the others changed.

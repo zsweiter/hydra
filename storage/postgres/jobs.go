@@ -228,7 +228,8 @@ var claimJobs = `
 	), leased AS (
 		INSERT INTO ha_leases(job_id, worker_id, expires_at)
 		SELECT id, $4, $5 FROM claimed
-		ON CONFLICT (job_id) DO UPDATE SET worker_id = EXCLUDED.worker_id, expires_at = EXCLUDED.expires_at
+		ON CONFLICT (job_id) DO UPDATE SET worker_id = EXCLUDED.worker_id, expires_at = EXCLUDED.expires_at,
+			interrupted = false, next_data = NULL
 	)
 	SELECT ` + jobColumns + ` FROM claimed`
 
@@ -269,17 +270,76 @@ func (s *Storage) AckJobs(ctx context.Context, jobIDs []string) error {
 }
 
 func (s *Storage) ExtendLease(ctx context.Context, jobID string, ttl time.Duration) error {
-	tag, err := s.exec(ctx, true, `UPDATE ha_leases SET expires_at = $1 WHERE job_id = $2`,
-		time.Now().Add(ttl).UnixMilli(), jobID)
+	var interrupted bool
+	err := s.pool.QueryRow(ctx, `UPDATE ha_leases SET expires_at = $1 WHERE job_id = $2 RETURNING interrupted`,
+		time.Now().Add(ttl).UnixMilli(), jobID).Scan(&interrupted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("lease not found: %s", jobID)
+	}
 	if err != nil {
 		return err
 	}
-
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("lease not found: %s", jobID)
+	if interrupted {
+		return storage.ErrInterrupted
 	}
-
 	return nil
+}
+
+func (s *Storage) InterruptRunningJobs(ctx context.Context, scheduleID string, data []byte) ([]string, error) {
+	// The record keeps the data the job runs with; the lease the
+	// new one, dropped if it is back to the former.
+	var ids []string
+	err := s.query(ctx, false, func(rows pgx.Rows) error {
+		var err error
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	}, `
+		WITH target AS (
+			SELECT j.id, j.data IS NOT DISTINCT FROM $2::bytea AS same
+			FROM ha_jobs j JOIN ha_leases l ON l.job_id = j.id
+			WHERE j.schedule_id = $1 AND j.status = 'processing' AND (l.interrupted OR j.data IS DISTINCT FROM $2::bytea)
+			FOR UPDATE OF l
+		), marked AS (
+			UPDATE ha_leases l SET interrupted = NOT t.same, next_data = CASE WHEN t.same THEN NULL ELSE $2::bytea END
+			FROM target t WHERE l.job_id = t.id
+			RETURNING l.job_id, l.interrupted
+		)
+		SELECT job_id FROM marked WHERE interrupted`,
+		scheduleID, data)
+	return ids, err
+}
+
+// nextData is the data column of a job leaving its lease: the
+// data given while it ran, if any (released holds the lease row
+// deleted).
+const nextData = `data = CASE WHEN (SELECT interrupted FROM released) THEN (SELECT next_data FROM released) ELSE data END`
+
+func (s *Storage) ReleaseJob(ctx context.Context, jobID string) error {
+	now := time.Now().UnixMilli()
+	tag, err := s.exec(ctx, false, `
+		WITH released AS (DELETE FROM ha_leases WHERE job_id = $1 RETURNING interrupted, next_data)
+		UPDATE ha_jobs SET status = 'pending', run_at = $2, updated_at = $2, `+nextData+`
+		WHERE id = $1 AND status = 'processing'`,
+		jobID, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("job not processing: %s", jobID)
+	}
+	return nil
+}
+
+func (s *Storage) UpdatePendingJobData(ctx context.Context, scheduleID string, data []byte) (int, error) {
+	// Row locks make the status check atomic with ClaimJobs.
+	tag, err := s.exec(ctx, false, `UPDATE ha_jobs SET data = $1, updated_at = $2
+		WHERE schedule_id = $3 AND status IN ('pending', 'scheduled')
+		AND NOT EXISTS (SELECT 1 FROM ha_leases l WHERE l.job_id = ha_jobs.id)`,
+		data, time.Now().UnixMilli(), scheduleID)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (storage.FailResult, error) {
@@ -288,8 +348,9 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 		// A retry lost to a database crash leaves the lease,
 		// which expires and recovers the job: relaxed is safe.
 		if _, err := s.exec(ctx, true, `
-			WITH released AS (DELETE FROM ha_leases WHERE job_id = $4)
-			UPDATE ha_jobs SET status = 'pending', attempts = $1, run_at = $2, updated_at = $3 WHERE id = $4`,
+			WITH released AS (DELETE FROM ha_leases WHERE job_id = $4 RETURNING interrupted, next_data)
+			UPDATE ha_jobs SET status = 'pending', attempts = $1, run_at = $2, updated_at = $3, `+nextData+`
+			WHERE id = $4`,
 			job.Attempts, nextRun.UnixMilli(), now.UnixMilli(), job.ID); err != nil {
 			return storage.FailResult{}, err
 		}
@@ -350,10 +411,11 @@ func (s *Storage) PromoteScheduled(ctx context.Context, now time.Time, limit int
 func (s *Storage) RecoverOrphaned(ctx context.Context, before time.Time) (int, error) {
 	tag, err := s.exec(ctx, true, `
 		WITH expired AS (
-			DELETE FROM ha_leases WHERE expires_at <= $1 RETURNING job_id
+			DELETE FROM ha_leases WHERE expires_at <= $1 RETURNING job_id, interrupted, next_data
 		)
-		UPDATE ha_jobs SET status = 'pending', updated_at = $1
-		WHERE id IN (SELECT job_id FROM expired)`, before.UnixMilli())
+		UPDATE ha_jobs j SET status = 'pending', updated_at = $1,
+			data = CASE WHEN e.interrupted THEN e.next_data ELSE j.data END
+		FROM expired e WHERE j.id = e.job_id`, before.UnixMilli())
 	if err != nil {
 		return 0, err
 	}

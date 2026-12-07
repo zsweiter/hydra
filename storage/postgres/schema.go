@@ -17,7 +17,30 @@ const migrationLock = 0x6879647261 // "hydra"
 // An instance finding it current runs no DDL: even a no-op
 // CREATE INDEX IF NOT EXISTS locks its table, and could
 // deadlock with instances already running.
-const schemaVersion = 2
+//
+// The version is signed by flavor: the full schema records
+// +schemaVersion, the scheduler-only one (hydra_scheduler tag)
+// -schemaVersion. A database built for one flavor is upgraded
+// by the other on its next boot instead of being skipped: the
+// full schema is a superset, and every DDL is idempotent.
+const schemaVersion = 3
+
+// current reports whether the stored version is up to date for
+// this build's flavor.
+func current(version int) bool {
+	if schedulerOnly {
+		return version <= -schemaVersion || version >= schemaVersion
+	}
+	return version >= schemaVersion
+}
+
+// recordVersion is the version this build's flavor stores.
+func recordVersion() int {
+	if schedulerOnly {
+		return -schemaVersion
+	}
+	return schemaVersion
+}
 
 // migrate creates or upgrades the schema, retrying when it
 // deadlocks with running instances (an upgrade while older
@@ -54,7 +77,7 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 		return err
 	}
 
-	if version >= schemaVersion {
+	if current(version) {
 		return tx.Commit(ctx)
 	}
 
@@ -107,6 +130,10 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 			expires_at BIGINT NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_leases_expires ON ha_leases(expires_at);
+		-- A job given new data while it runs keeps it here until
+		-- it runs again (storage.RunningJobInterrupter).
+		ALTER TABLE ha_leases ADD COLUMN IF NOT EXISTS interrupted BOOLEAN NOT NULL DEFAULT false;
+		ALTER TABLE ha_leases ADD COLUMN IF NOT EXISTS next_data BYTEA;
 
 		CREATE TABLE IF NOT EXISTS ha_schedules (
 			id TEXT PRIMARY KEY,
@@ -139,30 +166,41 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 		CREATE INDEX IF NOT EXISTS idx_schedules_window ON ha_schedules(next_run_at NULLS FIRST, shard) WHERE status = 0;
 		CREATE INDEX IF NOT EXISTS idx_schedules_changed ON ha_schedules(updated_at) WHERE status = 0;
 
-		CREATE TABLE IF NOT EXISTS ha_paused_queues (
-			queue TEXT PRIMARY KEY
-		);
-
 		CREATE TABLE IF NOT EXISTS ha_instances (
 			id TEXT PRIMARY KEY,
 			expires_at BIGINT NOT NULL
 		);
-
-		CREATE TABLE IF NOT EXISTS ha_dead_letters (
-			id TEXT PRIMARY KEY,
-			queue TEXT NOT NULL,
-			payload BYTEA,
-			error TEXT NOT NULL DEFAULT '',
-			failed_at BIGINT NOT NULL,
-			attempts INTEGER NOT NULL DEFAULT 0
-		);
-
-		DELETE FROM ha_schema;
 	`)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO ha_schema(version) VALUES ($1)`, schemaVersion); err != nil {
+
+	if !schedulerOnly {
+		// Worker-only tables: queue pausing and dead letters
+		// belong to the embedded library's worker pool; a
+		// scheduler-only database never uses them.
+		if _, err := tx.Exec(ctx, `
+			CREATE TABLE IF NOT EXISTS ha_paused_queues (
+				queue TEXT PRIMARY KEY
+			);
+
+			CREATE TABLE IF NOT EXISTS ha_dead_letters (
+				id TEXT PRIMARY KEY,
+				queue TEXT NOT NULL,
+				payload BYTEA,
+				error TEXT NOT NULL DEFAULT '',
+				failed_at BIGINT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0
+			);
+		`); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM ha_schema`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO ha_schema(version) VALUES ($1)`, recordVersion()); err != nil {
 		return err
 	}
 

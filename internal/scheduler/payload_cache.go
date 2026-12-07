@@ -10,6 +10,12 @@ import (
 // generation of the cache holds.
 const payloadCacheSize = 16384
 
+// payloadCacheBytes is the data budget of one cache generation:
+// a generation holding more data rolls over, so the payloads in
+// the cache never exceed roughly twice the budget, whatever
+// their size. Tests lower it; it is not a configuration.
+var payloadCacheBytes = 256 << 20 // 256 MiB
+
 // payload is what a schedule revision carries besides its
 // timing: what its occurrences publish or run.
 type payload struct {
@@ -27,9 +33,14 @@ type payload struct {
 // event (see drainEvents).
 //
 // Payloads are shared, read-only, by the jobs built from them.
-// Two generations bound the cache, as compileCache.
+// Two generations bound the cache, as compileCache: so many
+// entries, and so much data, at most.
 type payloadCache struct {
 	cur, prev map[string]payload
+
+	// curBytes is the data cur holds; when it, or the entry
+	// count, would cross the budget, cur rolls over into prev.
+	curBytes int
 }
 
 func (c *payloadCache) has(id string) bool {
@@ -65,13 +76,29 @@ func (c *payloadCache) store(id string, p payload) {
 	if c.cur == nil {
 		c.cur = make(map[string]payload)
 	}
-	if len(c.cur) >= payloadCacheSize {
-		c.prev, c.cur = c.cur, make(map[string]payload, payloadCacheSize)
+
+	if old, ok := c.cur[id]; ok {
+		// Already in this generation: only the bytes move.
+		c.curBytes += len(p.data) - len(old.data)
+	} else {
+		// One payload over the budget is still cached: a
+		// generation may exceed the budget by that much, and
+		// MAX_DATA bounds the payload size.
+		if len(c.cur) >= payloadCacheSize || c.curBytes+len(p.data) > payloadCacheBytes {
+			c.prev, c.cur = c.cur, make(map[string]payload, payloadCacheSize)
+			c.curBytes = 0
+		}
+		c.curBytes += len(p.data)
 	}
+
 	c.cur[id] = p
 }
 
 func (c *payloadCache) drop(id string) {
+	if old, ok := c.cur[id]; ok {
+		c.curBytes -= len(old.data)
+	}
+
 	delete(c.cur, id)
 	delete(c.prev, id)
 }

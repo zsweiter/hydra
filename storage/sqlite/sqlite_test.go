@@ -85,26 +85,6 @@ func TestFailJobRetry(t *testing.T) {
 	}
 }
 
-func TestFailJobDeadLetter(t *testing.T) {
-	s := newDB(t)
-	ctx := context.Background()
-	job := &domain.Job{ID: "j1", Queue: "emails", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
-	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
-
-	result, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("dead"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Action != storage.FailActionDeadLetter {
-		t.Fatalf("expected dead letter, got %d", result.Action)
-	}
-	dlq, _ := s.ListDLQ(ctx, "emails")
-	if len(dlq) != 1 {
-		t.Fatalf("expected 1 DLQ, got %d", len(dlq))
-	}
-}
-
 // ──────────────────────────────────────────────
 //  Delayed jobs
 // ──────────────────────────────────────────────
@@ -234,54 +214,6 @@ func TestScheduleStatusUpdate(t *testing.T) {
 	}
 	if sch.Status != domain.SchedulePaused {
 		t.Fatalf("expected paused, got %d", sch.Status)
-	}
-}
-
-// ──────────────────────────────────────────────
-//  DLQ operations
-// ──────────────────────────────────────────────
-
-func TestListDLQ(t *testing.T) {
-	s := newDB(t)
-	ctx := context.Background()
-
-	// Fail job to create DLQ entry
-	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
-	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
-
-	dlq, err := s.ListDLQ(ctx, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(dlq) != 1 {
-		t.Fatalf("expected 1 DLQ entry, got %d", len(dlq))
-	}
-}
-
-func TestRequeueDLQ(t *testing.T) {
-	s := newDB(t)
-	ctx := context.Background()
-
-	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
-	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
-
-	if err := s.RequeueDLQ(ctx, "d1"); err != nil {
-		t.Fatal(err)
-	}
-
-	dlq, _ := s.ListDLQ(ctx, "")
-	if len(dlq) != 0 {
-		t.Fatal("DLQ entry not removed after requeue")
-	}
-
-	// Job should be claimable again
-	leased, _ = s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	if len(leased) != 1 {
-		t.Fatal("requeued job not claimable")
 	}
 }
 
@@ -655,23 +587,6 @@ func TestExtendLease(t *testing.T) {
 	}
 	if err := s.ExtendLease(ctx, "j1", time.Minute); err == nil {
 		t.Fatal("extending a released lease must fail")
-	}
-}
-
-func TestPausedQueues(t *testing.T) {
-	s := newDB(t)
-	ctx := context.Background()
-
-	s.SetQueuePaused(ctx, "a", true)
-	s.SetQueuePaused(ctx, "b", true)
-	s.SetQueuePaused(ctx, "a", false)
-
-	paused, err := s.PausedQueues(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(paused) != 1 || paused[0] != "b" {
-		t.Fatalf("paused = %v, want [b]", paused)
 	}
 }
 

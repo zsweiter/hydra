@@ -9,11 +9,12 @@ import (
 	"sort"
 	"strconv"
 
+	"time"
+
 	"github.com/redis/go-redis/v9"
 	"github.com/zsweiter/hydra/domain"
 	"github.com/zsweiter/hydra/storage"
 	"github.com/zsweiter/hydra/storage/internal/codec"
-	"time"
 )
 
 func (s *Storage) SaveJob(ctx context.Context, job *domain.Job) error {
@@ -197,6 +198,9 @@ func (s *Storage) AckJobs(ctx context.Context, jobIDs []string) error {
 	pipe.ZRem(ctx, s.k.leases(), members...)
 	for _, id := range jobIDs {
 		pipe.HSet(ctx, s.k.job(id), "status", "completed", "updated_at", now)
+		// New data given while it ran: the job completed with
+		// the data recorded.
+		pipe.HDel(ctx, s.k.job(id), fieldNextData)
 	}
 	pipe.ZAdd(ctx, s.k.completed(), done...)
 
@@ -205,17 +209,134 @@ func (s *Storage) AckJobs(ctx context.Context, jobIDs []string) error {
 }
 
 func (s *Storage) ExtendLease(ctx context.Context, jobID string, ttl time.Duration) error {
-	// XX only updates an existing lease; CH reports whether it did.
-	n, err := s.rdb.ZAddArgs(ctx, s.k.leases(), redis.ZAddArgs{
+	pipe := s.rdb.Pipeline()
+	// XX only updates an existing lease. Whether there is one is
+	// read back: CH would report an extension to the same
+	// millisecond as none.
+	pipe.ZAddArgs(ctx, s.k.leases(), redis.ZAddArgs{
 		XX:      true,
-		Ch:      true,
 		Members: []redis.Z{{Score: float64(time.Now().Add(ttl).UnixMilli()), Member: jobID}},
-	}).Result()
+	})
+
+	leased := pipe.ZScore(ctx, s.k.leases(), jobID)
+	interrupted := pipe.HExists(ctx, s.k.job(jobID), fieldNextData)
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+
+	if errors.Is(leased.Err(), redis.Nil) {
+		return fmt.Errorf("lease not found: %s", jobID)
+	}
+
+	if interrupted.Val() {
+		return storage.ErrInterrupted
+	}
+
+	return nil
+}
+
+// fieldNextData holds, in the hash of a job given new data
+// while it runs, that data until the job runs again
+// (storage.RunningJobInterrupter): the paths back to pending move
+// it into data, the others delete it.
+const fieldNextData = "next_data"
+
+// nextDataLua defines, for the scripts that put a job back to
+// pending, apply_next_data(key): it moves the next_data of the
+// job hash key, if any, into its data.
+const nextDataLua = `
+	local function apply_next_data(key)
+		local v = redis.call('HGET', key, 'next_data')
+		if v then
+			redis.call('HSET', key, 'data', v)
+			redis.call('HDEL', key, 'next_data')
+		end
+	end
+`
+
+// applyNextData applies the next_data of the job hash KEYS[1].
+// It returns 1: a nil reply would fail the transaction it runs
+// in.
+const applyNextData = nextDataLua + `
+	apply_next_data(KEYS[1])
+	return 1
+`
+
+// interruptScript gives the data ARGV[1] to the jobs KEYS[2..]
+// (ARGV[2..] their IDs) holding a lease in KEYS[1], and returns
+// the IDs of those that run with other data. A lease taken but
+// not marked processing yet gets it in data: ClaimJobs reads the
+// hash afterwards. A job given back the data it runs with has
+// nothing to run again.
+var interruptScript = redis.NewScript(`
+	local ids = {}
+	for i = 2, #KEYS do
+		local id = ARGV[i]
+		if redis.call('ZSCORE', KEYS[1], id) then
+			if redis.call('HGET', KEYS[i], 'status') ~= 'processing' then
+				redis.call('HSET', KEYS[i], 'data', ARGV[1])
+			elseif redis.call('HGET', KEYS[i], 'data') == ARGV[1] then
+				redis.call('HDEL', KEYS[i], 'next_data')
+			else
+				redis.call('HSET', KEYS[i], 'next_data', ARGV[1])
+				table.insert(ids, id)
+			end
+		end
+	end
+	return ids
+`)
+
+func (s *Storage) InterruptRunningJobs(ctx context.Context, scheduleID string, data []byte) ([]string, error) {
+	ids, err := s.rdb.ZRange(ctx, s.k.scheduleJobs(scheduleID), 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	var changed []string
+	for chunk := range slices.Chunk(ids, updatePendingChunk) {
+		keys := make([]string, 0, len(chunk)+1)
+		args := make([]any, 0, len(chunk)+1)
+		keys = append(keys, s.k.leases())
+		args = append(args, data)
+		for _, id := range chunk {
+			keys = append(keys, s.k.job(id))
+			args = append(args, id)
+		}
+
+		got, err := interruptScript.Run(ctx, s.rdb, keys, args...).StringSlice()
+		if err != nil {
+			return changed, err
+		}
+		changed = append(changed, got...)
+	}
+
+	return changed, nil
+}
+
+// releaseScript puts the job of hash KEYS[2] (ID ARGV[1]) back
+// on its ready list KEYS[3], due ARGV[2], if it holds a lease
+// in KEYS[1], and reports whether it did.
+var releaseScript = redis.NewScript(nextDataLua + `
+	if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+	apply_next_data(KEYS[2])
+	redis.call('HSET', KEYS[2], 'status', 'pending', 'run_at', ARGV[2], 'updated_at', ARGV[2])
+	redis.call('LPUSH', KEYS[3], ARGV[1])
+	return 1
+`)
+
+func (s *Storage) ReleaseJob(ctx context.Context, jobID string) error {
+	queue, err := s.rdb.HGet(ctx, s.k.job(jobID), "queue").Result()
+	if err != nil {
+		return fmt.Errorf("release %s: %w", jobID, err)
+	}
+
+	n, err := releaseScript.Run(ctx, s.rdb, []string{s.k.leases(), s.k.job(jobID), s.k.ready(queue)},
+		jobID, time.Now().UnixMilli()).Int()
 	if err != nil {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("lease not found: %s", jobID)
+		return fmt.Errorf("job not processing: %s", jobID)
 	}
 	return nil
 }
@@ -225,11 +346,13 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 	nextRun, retry := job.Fail(now)
 
 	// Whether to retry is decided here, so a transaction is
-	// enough: no script, no keys built at run time.
+	// enough: no keys built at run time.
 	pipe := s.rdb.TxPipeline()
 	pipe.ZRem(ctx, s.k.leases(), job.ID)
 
 	if retry {
+		// Retried with the data given while it ran, if any.
+		pipe.Eval(ctx, applyNextData, []string{s.k.job(job.ID)})
 		pipe.HSet(ctx, s.k.job(job.ID), "status", "pending", "attempts", job.Attempts,
 			"run_at", nextRun.UnixMilli(), "updated_at", now.UnixMilli())
 		pipe.ZAdd(ctx, s.k.scheduled(), redis.Z{Score: float64(nextRun.UnixMilli()), Member: job.ID})
@@ -241,6 +364,7 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 	}
 
 	pipe.HSet(ctx, s.k.job(job.ID), "status", "dead_letter", "attempts", job.Attempts, "updated_at", now.UnixMilli())
+	pipe.HDel(ctx, s.k.job(job.ID), fieldNextData)
 	// A job dead-lettered again replaces its entry.
 	pipe.HSet(ctx, s.k.dlq(job.ID), "id", job.ID, "queue", job.Queue, "payload", job.Data, "error", failErr.Error(),
 		"failed_at", now.Format(time.RFC3339), "attempts", job.Attempts)
@@ -248,6 +372,7 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 	if _, err := pipe.Exec(ctx); err != nil {
 		return storage.FailResult{}, err
 	}
+
 	return storage.FailResult{Action: storage.FailActionDeadLetter}, nil
 }
 
@@ -292,12 +417,58 @@ func (s *Storage) readyCounts(ctx context.Context) (map[domain.QueueName]int64, 
 	return counts, nil
 }
 
+// updatePendingDataScript sets the data of the job hashes
+// KEYS[2..] whose job is pending and not leased (KEYS[1]),
+// checked atomically with the write: ClaimJobs leases a job in
+// one step and marks its hash afterwards. ARGV holds the data,
+// the update time and the job IDs.
+var updatePendingDataScript = redis.NewScript(`
+	local n = 0
+	for i = 2, #KEYS do
+		if redis.call('HGET', KEYS[i], 'status') == 'pending' and not redis.call('ZSCORE', KEYS[1], ARGV[i + 1]) then
+			redis.call('HSET', KEYS[i], 'data', ARGV[1], 'updated_at', ARGV[2])
+			n = n + 1
+		end
+	end
+	return n
+`)
+
+// updatePendingChunk caps the jobs of one script call.
+const updatePendingChunk = 500
+
+func (s *Storage) UpdatePendingJobData(ctx context.Context, scheduleID string, data []byte) (int, error) {
+	ids, err := s.rdb.ZRange(ctx, s.k.scheduleJobs(scheduleID), 0, -1).Result()
+	if err != nil {
+		return 0, err
+	}
+
+	now := time.Now().UnixMilli()
+	total := 0
+	for chunk := range slices.Chunk(ids, updatePendingChunk) {
+		keys := make([]string, 0, len(chunk)+1)
+		args := make([]any, 0, len(chunk)+2)
+		keys = append(keys, s.k.leases())
+		args = append(args, data, now)
+		for _, id := range chunk {
+			keys = append(keys, s.k.job(id))
+			args = append(args, id)
+		}
+		n, err := updatePendingDataScript.Run(ctx, s.rdb, keys, args...).Int()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+
+	return total, nil
+}
+
 // requeueScript moves job IDs onto their ready lists if each is
 // still in the set KEYS[1] with a score up to ARGV[1]. KEYS holds,
 // per ID in ARGV[2..], its job hash and ready list, so the
 // script touches only declared keys. Checking membership makes
 // it safe against instances doing the same concurrently.
-var requeueScript = redis.NewScript(`
+var requeueScript = redis.NewScript(nextDataLua + `
 	local n = 0
 	for i = 2, #ARGV do
 		local id = ARGV[i]
@@ -306,6 +477,7 @@ var requeueScript = redis.NewScript(`
 			redis.call('ZREM', KEYS[1], id)
 			redis.call('LPUSH', KEYS[2 * i - 1], id)
 			redis.call('HSET', KEYS[2 * i - 2], 'status', 'pending', 'updated_at', ARGV[1])
+			apply_next_data(KEYS[2 * i - 2])
 			n = n + 1
 		end
 	end
@@ -483,6 +655,7 @@ func (s *Storage) ListDLQ(ctx context.Context, queue domain.QueueName) ([]storag
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+
 	return result, nil
 }
 

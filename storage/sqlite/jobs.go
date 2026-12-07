@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -267,17 +268,107 @@ func (s *Storage) AckJobs(ctx context.Context, jobIDs []string) error {
 }
 
 func (s *Storage) ExtendLease(ctx context.Context, jobID string, ttl time.Duration) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE ha_leases SET expires_at = ? WHERE job_id = ?`,
-		time.Now().Add(ttl).UnixMilli(), jobID)
+	var interrupted bool
+	err := s.db.QueryRowContext(ctx, `UPDATE ha_leases SET expires_at = ? WHERE job_id = ? RETURNING interrupted`,
+		time.Now().Add(ttl).UnixMilli(), jobID).Scan(&interrupted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("lease not found: %s", jobID)
+	}
 	if err != nil {
 		return err
 	}
+	if interrupted {
+		return storage.ErrInterrupted
+	}
+	return nil
+}
 
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("lease not found: %s", jobID)
+func (s *Storage) InterruptRunningJobs(ctx context.Context, scheduleID string, data []byte) ([]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// Back to the data they run with: nothing to run again.
+	if _, err := tx.ExecContext(ctx, `UPDATE ha_leases SET interrupted = 0, next_data = NULL
+		WHERE interrupted = 1 AND job_id IN (SELECT id FROM ha_jobs WHERE schedule_id = ? AND status = 'processing' AND data IS ?)`,
+		scheduleID, data); err != nil {
+		return nil, err
 	}
 
-	return nil
+	rows, err := tx.QueryContext(ctx, `SELECT j.id FROM ha_jobs j JOIN ha_leases l ON l.job_id = j.id
+		WHERE j.schedule_id = ? AND j.status = 'processing' AND j.data IS NOT ?`, scheduleID, data)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for chunk := range slices.Chunk(ids, maxParams-1) {
+		args := anySlice(chunk)
+		if _, err := tx.ExecContext(ctx, `UPDATE ha_leases SET interrupted = 1, next_data = ? WHERE job_id IN (`+placeholders(len(args))+`)`,
+			append([]any{data}, args...)...); err != nil {
+			return nil, err
+		}
+	}
+
+	return ids, tx.Commit()
+}
+
+// applyNextData moves into the record of a job whose lease is
+// ending the data it was given while it ran, if any.
+func applyNextData(ctx context.Context, tx *sql.Tx, jobID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE ha_jobs SET data = (SELECT next_data FROM ha_leases WHERE job_id = ?)
+		WHERE id = ? AND EXISTS (SELECT 1 FROM ha_leases WHERE job_id = ? AND interrupted = 1)`, jobID, jobID, jobID)
+	return err
+}
+
+func (s *Storage) ReleaseJob(ctx context.Context, jobID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := applyNextData(ctx, tx, jobID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ha_leases WHERE job_id = ?`, jobID); err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	res, err := tx.ExecContext(ctx, `UPDATE ha_jobs SET status = 'pending', run_at = ?, updated_at = ?
+		WHERE id = ? AND status = 'processing'`, now, now, jobID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("job not processing: %s", jobID)
+	}
+	return tx.Commit()
+}
+
+func (s *Storage) UpdatePendingJobData(ctx context.Context, scheduleID string, data []byte) (int, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE ha_jobs SET data = ?, updated_at = ?
+		WHERE schedule_id = ? AND status IN ('pending', 'scheduled') AND id NOT IN (SELECT job_id FROM ha_leases)`,
+		data, time.Now().UnixMilli(), scheduleID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (storage.FailResult, error) {
@@ -289,6 +380,10 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 	defer tx.Rollback()
 
 	if nextRun, retry := job.Fail(time.Now()); retry {
+		// Retried with the data given while it ran, if any.
+		if err := applyNextData(ctx, tx, job.ID); err != nil {
+			return storage.FailResult{}, err
+		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM ha_leases WHERE job_id = ?`, job.ID)
 		if err != nil {
 			return storage.FailResult{}, err
@@ -306,6 +401,21 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 	_, err = tx.ExecContext(ctx, `DELETE FROM ha_leases WHERE job_id = ?`, job.ID)
 	if err != nil {
 		return storage.FailResult{}, err
+	}
+
+	// A scheduler-only build has no dead letters: the delivery
+	// outbox retries forever (the producer fixes the schedule or
+	// cancels it), so an exhausted job stays pending for the
+	// next attempt instead of looking for a table that is not
+	// there.
+	if schedulerOnly {
+		_, err = tx.ExecContext(ctx, `UPDATE ha_jobs SET status = 'pending', attempts = 0, updated_at = ? WHERE id = ?`,
+			job.UpdatedAt.UnixMilli(), job.ID)
+		if err != nil {
+			return storage.FailResult{}, err
+		}
+
+		return storage.FailResult{Action: storage.FailActionRetry}, tx.Commit()
 	}
 
 	_, err = tx.ExecContext(ctx, `UPDATE ha_jobs SET status = ?, attempts = ?, updated_at = ? WHERE id = ?`,
@@ -386,6 +496,9 @@ func (s *Storage) RecoverOrphaned(ctx context.Context, before time.Time) (int, e
 	rows.Close()
 
 	for _, id := range ids {
+		if err := applyNextData(ctx, tx, id); err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ha_leases WHERE job_id = ?`, id); err != nil {
 			return 0, err
 		}

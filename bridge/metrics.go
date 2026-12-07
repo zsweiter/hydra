@@ -32,6 +32,10 @@ type Metrics struct {
 	DefinitionsCancelled atomic.Int64
 	DefinitionsDeleted   atomic.Int64
 
+	// DataChanges counts data changes applied (put, patch,
+	// rollback), each a new revision.
+	DataChanges atomic.Int64
+
 	// DefinitionsUnknown counts state changes discarded because
 	// their schedule does not exist.
 	DefinitionsUnknown atomic.Int64

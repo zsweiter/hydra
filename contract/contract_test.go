@@ -147,3 +147,40 @@ func TestParseOccurrence(t *testing.T) {
 		t.Fatalf("occurrence %+v %v %v", o, ok, err)
 	}
 }
+
+func TestParseDataChange(t *testing.T) {
+	base := func(rec map[string]string) map[string]string {
+		a := map[string]string{AttrSpecVersion: SpecVersion, AttrID: "e1", AttrSource: "/s", AttrType: "t", AttrRecID: "sub-1"}
+		for k, v := range rec {
+			a[k] = v
+		}
+		return a
+	}
+
+	d, err := ParseDefinition(base(map[string]string{AttrAction: "rollback", AttrRevisionTo: "3"}))
+	if err != nil || !d.ChangesData() || d.ChangesState() || d.Revision != 3 {
+		t.Fatalf("rollback: %+v, %v", d, err)
+	}
+	attrs, err := d.Attributes()
+	if err != nil || attrs[AttrAction] != "rollback" || attrs[AttrRevisionTo] != "3" || len(attrs) != 3 {
+		t.Fatalf("attributes %v, %v", attrs, err)
+	}
+	for _, a := range []string{"put", "patch"} {
+		if d, err := ParseDefinition(base(map[string]string{AttrAction: a})); err != nil || !d.ChangesData() {
+			t.Fatalf("%s: %+v, %v", a, d, err)
+		}
+	}
+
+	for name, rec := range map[string]map[string]string{
+		"rule on a put":       {AttrAction: "put", AttrRecType: "interval", AttrRule: "PT1M"},
+		"target on a patch":   {AttrAction: "patch", AttrTarget: "x"},
+		"revision on a put":   {AttrAction: "put", AttrRevisionTo: "1"},
+		"revision on create":  {AttrRecType: "interval", AttrRule: "PT1M", AttrRevisionTo: "1"},
+		"negative revision":   {AttrAction: "rollback", AttrRevisionTo: "-1"},
+		"revision not number": {AttrAction: "rollback", AttrRevisionTo: "last"},
+	} {
+		if _, err := ParseDefinition(base(rec)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: err %v, want ErrInvalid", name, err)
+		}
+	}
+}

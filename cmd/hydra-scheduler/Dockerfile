@@ -36,7 +36,7 @@ ARG EXTRA_TAGS=""
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -e; \
-    tags="timetzdata netgo osusergo $STORE $EXTRA_TAGS"; \
+    tags="timetzdata netgo osusergo hydra_scheduler $STORE $EXTRA_TAGS"; \
     ldflags="-s -w -X main.version=${VERSION}"; \
     case "$STORE" in \
       sqlite) export CGO_ENABLED=1; tags="$tags sqlite_omit_load_extension"; \

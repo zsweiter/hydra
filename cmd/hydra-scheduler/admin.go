@@ -131,6 +131,13 @@ func scheduleView(s *domain.JobSchedule) map[string]any {
 	for k, v := range bridge.Lifecycle(s) {
 		view[k] = v
 	}
+	if action, restored := bridge.DataChange(s); action != "" {
+		// The revision changed only the data.
+		view["data_action"] = action
+		if restored > 0 {
+			view["restored"] = restored
+		}
+	}
 	return view
 }
 

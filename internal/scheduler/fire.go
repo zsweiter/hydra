@@ -134,6 +134,14 @@ func (s *Scheduler) fire(ctx context.Context, batch []*HeapEntry) {
 				s.adopt(sch)
 			}
 		default:
+			if entry.undelivered != nil && !sch.UpdatedAt.Equal(entry.UpdatedAt) {
+				// Saved since they were built, e.g. its data
+				// changed on another instance: occurrences not
+				// delivered yet carry the current data.
+				for _, job := range entry.undelivered {
+					job.Data, job.Metadata = sch.Data, sch.Metadata
+				}
+			}
 			firings = append(firings, s.alloc.firing(firing{entry: entry, claim: *entry.pending, behind: entry.inBacklog}))
 		}
 	}

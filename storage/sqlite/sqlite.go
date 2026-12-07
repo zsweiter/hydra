@@ -32,9 +32,11 @@ type Storage struct {
 }
 
 var (
-	_ storage.Storage              = (*Storage)(nil)
-	_ storage.LightScheduleLoader  = (*Storage)(nil)
-	_ storage.ScheduleBatchDeleter = (*Storage)(nil)
+	_ storage.Storage               = (*Storage)(nil)
+	_ storage.LightScheduleLoader   = (*Storage)(nil)
+	_ storage.ScheduleBatchDeleter  = (*Storage)(nil)
+	_ storage.PendingJobDataUpdater = (*Storage)(nil)
+	_ storage.RunningJobInterrupter = (*Storage)(nil)
 )
 
 // stmtCacheSize is how many prepared statements each

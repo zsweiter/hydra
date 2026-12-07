@@ -36,10 +36,14 @@
 //	CATCHUP_BATCH occurrences a catch_up schedule replays per claim (default: 100)
 //	WINDOW        how far ahead schedules are held in memory (default: PT1M)
 //	WINDOW_LIMIT  schedules loaded at most per window (default: 10000)
+//	MAX_DATA      largest definition body, in bytes; a bigger one is discarded
+//	                    (default: 1048576, the NATS max_payload default)
 //	FIRE_BATCH    due schedules fired together (default: 512)
 //	CLAIM_CONCURRENCY concurrent claim round trips per batch (default: 4)
 //	HISTORY_TTL   delete ended, cancelled and archived schedules older than this;
 //	                    0 keeps them (default: P7D)
+//	HISTORY_REVISIONS archived revisions kept per schedule, newest first;
+//	                    0 keeps them all (default: 3)
 //	SHUTDOWN_TIMEOUT how long definitions and the batch under way may still take
 //	                    once a shutdown starts (default: PT5S)
 //	ADMIN_ADDR    internal admin address for /livez, /readyz, /healthz and /metrics (default: off)
@@ -165,7 +169,7 @@ func run(ctx context.Context, log logger.Logger) error {
 		br.Close(closing)
 	}()
 
-	b := bridge.New(br.Publisher(), bridge.WithPrefix(cfg.broker.prefix), bridge.WithLogger(log))
+	b := bridge.New(br.Publisher(), bridge.WithPrefix(cfg.broker.prefix), bridge.WithLogger(log), bridge.WithMaxData(cfg.maxData))
 	svc, err := scheduling.New(scheduling.Config{
 		Store:            store,
 		Deliver:          b.Deliver,
@@ -177,6 +181,7 @@ func run(ctx context.Context, log logger.Logger) error {
 		FireBatch:        cfg.fireBatch,
 		ClaimConcurrency: cfg.concurrency,
 		HistoryTTL:       cfg.historyTTL,
+		HistoryRevisions: cfg.historyRevisions,
 		DrainTimeout:     cfg.shutdownTimeout,
 	})
 	if err != nil {
@@ -207,8 +212,9 @@ func run(ctx context.Context, log logger.Logger) error {
 
 	log.Info("hydra-scheduler started", logger.Fields{
 		"version": version, "transport": cfg.transport.name, "sources": cfg.broker.sources,
-		"prefix": cfg.broker.prefix, "group": cfg.broker.group,
+		"prefix": cfg.broker.prefix, "group": cfg.broker.group, "max_data": cfg.maxData,
 		"sync_interval": cfg.syncInterval.String(), "history_ttl": cfg.historyTTL.String(),
+		"history_revisions": cfg.historyRevisions,
 	})
 
 	// Store open, broker connected, schedules loaded: ready.

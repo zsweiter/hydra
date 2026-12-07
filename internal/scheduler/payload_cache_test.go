@@ -30,8 +30,7 @@ func (s *countingStore) LoadSchedulesLight(ctx context.Context, ids []string) ([
 // A schedule firing often is read in full once per revision;
 // a change saved elsewhere (another instance: no event here)
 // is read in full again and its new payload delivered.
-func TestPayloadCacheByRevision(t *testing.T) {
-	store := &countingStore{Storage: memory.New()}
+func TestPayloadCacheByRevision(t *testing.T) {	store := &countingStore{Storage: memory.New()}
 	ctx := context.Background()
 
 	sch := domain.NewJobSchedule("s1", "s1", []byte("v1"), domain.NewIntervalScheduleRule(20*time.Millisecond))
@@ -88,5 +87,56 @@ func TestPayloadCacheByRevision(t *testing.T) {
 	}
 	if full := store.full.Load(); full != 2 {
 		t.Fatalf("read %d in full, want 2 (one per revision)", full)
+	}
+}
+
+// The cache is bounded in bytes, not only in entries: a
+// generation holding more data than its budget rolls over, so
+// the payloads in the cache never add up to much more than
+// twice the budget, whatever their size.
+func TestPayloadCacheByteBudget(t *testing.T) {
+	old := payloadCacheBytes
+	payloadCacheBytes = 300
+	t.Cleanup(func() { payloadCacheBytes = old })
+
+	updated := time.Now().Add(-time.Minute)
+	var c payloadCache
+	c.store("a", payload{updatedAt: updated, version: 1, data: make([]byte, 100)})
+	c.store("b", payload{data: make([]byte, 100)})
+	if c.curBytes != 200 || len(c.cur) != 2 {
+		t.Fatalf("after 2 stores: %d bytes in %d entries", c.curBytes, len(c.cur))
+	}
+	// 300 bytes fill the budget exactly: still one generation.
+	c.store("c", payload{data: make([]byte, 100)})
+	if len(c.cur) != 3 || c.curBytes != 300 || len(c.prev) != 0 {
+		t.Fatalf("third store rotated early: cur %d entries %d bytes, prev %d", len(c.cur), c.curBytes, len(c.prev))
+	}
+	// One more payload rolls the generation: cur holds the
+	// newcomer alone, prev holds the three.
+	c.store("d", payload{data: make([]byte, 100)})
+	if len(c.cur) != 1 || c.curBytes != 100 || len(c.prev) != 3 {
+		t.Fatalf("after rollover: cur %d entries %d bytes, prev %d entries", len(c.cur), c.curBytes, len(c.prev))
+	}
+	// A payload already in this generation only moves its bytes.
+	c.store("d", payload{data: make([]byte, 50)})
+	if len(c.cur) != 1 || c.curBytes != 50 {
+		t.Fatalf("re-store: %d entries %d bytes, want 1 entry and 50 bytes", len(c.cur), c.curBytes)
+	}
+	// Dropping releases its bytes.
+	c.drop("d")
+	if len(c.cur) != 0 || c.curBytes != 0 {
+		t.Fatalf("after drop: %d entries %d bytes", len(c.cur), c.curBytes)
+	}
+	// Promotion from prev re-enters the accounting.
+	c.store("e", payload{updatedAt: updated, version: 1, data: make([]byte, 100)})
+	if len(c.cur) != 1 || c.curBytes != 100 {
+		t.Fatalf("after e: %d entries %d bytes", len(c.cur), c.curBytes)
+	}
+	sch := domain.JobSchedule{ID: "a", UpdatedAt: updated, Version: 1}
+	if !c.fill(&sch) || len(sch.Data) != 100 {
+		t.Fatalf("fill from prev: %v, data %d", sch, len(sch.Data))
+	}
+	if len(c.cur) != 2 || c.curBytes != 200 {
+		t.Fatalf("after promotion: %d entries %d bytes, want 2 entries and 200 bytes", len(c.cur), c.curBytes)
 	}
 }

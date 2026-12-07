@@ -7,7 +7,7 @@ MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra
 # hydra-scheduler build settings. One binary and image per store
 # (redis also covers Valkey and Dragonfly). aarch64 is arm64 in
 # Go and Docker platform names.
-VERSION    ?= 0.2.5
+VERSION    ?= 0.2.6
 IMAGE      ?= hydra-scheduler
 STORES     ?= sqlite redis postgres
 PLATFORMS  ?= linux/amd64,linux/arm64
@@ -149,12 +149,12 @@ bench-compare:
 scheduler: $(addprefix scheduler-,$(STORES))
 
 scheduler-sqlite:
-	CGO_ENABLED=1 go build -trimpath -tags "$(TAGS) sqlite sqlite_omit_load_extension" \
+	CGO_ENABLED=1 go build -trimpath -tags "$(TAGS) hydra_scheduler sqlite sqlite_omit_load_extension" \
 		-ldflags "$(LDFLAGS) -linkmode external -extldflags -static" \
 		-o $(BIN)/hydra-scheduler-sqlite ./cmd/hydra-scheduler
 
 scheduler-redis scheduler-postgres: scheduler-%:
-	CGO_ENABLED=0 go build -trimpath -tags "$(TAGS) $*" -ldflags "$(LDFLAGS)" \
+	CGO_ENABLED=0 go build -trimpath -tags "$(TAGS) hydra_scheduler $*" -ldflags "$(LDFLAGS)" \
 		-o $(BIN)/hydra-scheduler-$* ./cmd/hydra-scheduler
 
 # Cross-compiled in Docker (tonistiigi/xx, no QEMU needed), so

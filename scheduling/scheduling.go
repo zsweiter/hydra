@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +60,13 @@ type Config struct {
 	// HistoryTTL deletes ended, cancelled and archived schedules
 	// older than it. Zero keeps them.
 	HistoryTTL time.Duration
+
+	// HistoryRevisions deletes archived revisions beyond the
+	// newest it keeps: after a change archives revision r of a
+	// schedule, archives 1..(r-HistoryRevisions) are gone.
+	// Zero keeps every archive. Rollbacks to purged revisions
+	// fail with contract's ErrRevisionNotFound.
+	HistoryRevisions int
 
 	// DrainTimeout is how long the batch being fired when the
 	// Service stops may still take to be delivered and claimed;
@@ -248,6 +257,9 @@ func (s *Service) Save(ctx context.Context, schedules []*domain.JobSchedule) ([]
 	if err != nil {
 		return nil, err
 	}
+	if s.cfg.HistoryRevisions > 0 {
+		s.trimArchives(ctx, schedules)
+	}
 
 	for i, sch := range schedules {
 		if errs[i] == nil {
@@ -256,6 +268,52 @@ func (s *Service) Save(ctx context.Context, schedules []*domain.JobSchedule) ([]
 	}
 
 	return errs, nil
+}
+
+// trimArchives deletes archived revisions beyond the retention
+// cap: after a change archives revision r of a schedule, its
+// archives 1..(r-HistoryRevisions) are gone. Archive ids are
+// `<key>#<revision>` (bridge.revisionID), so an id ending in
+// #<digits> is an archive; every change archives the revision
+// it replaces, so the numbers are contiguous from 1.
+//
+// A failed trim leaves more history than needed, never less:
+// it is retried on the next Save.
+func (s *Service) trimArchives(ctx context.Context, schedules []*domain.JobSchedule) {
+	latest := map[string]int{} // key -> highest revision archived in this batch
+	for _, sch := range schedules {
+		i := strings.LastIndexByte(sch.ID, '#')
+		if i < 0 {
+			continue
+		}
+
+		rev, err := strconv.Atoi(sch.ID[i+1:])
+		if err != nil || rev < 1 {
+			continue
+		}
+		if key := sch.ID[:i]; rev > latest[key] {
+			latest[key] = rev
+		}
+	}
+
+	var stale []string
+	for key, rev := range latest {
+		for r := 1; r <= rev-s.cfg.HistoryRevisions; r++ {
+			stale = append(stale, key+"#"+strconv.Itoa(r))
+		}
+	}
+
+	if len(stale) == 0 {
+		return
+	}
+
+	if err := storage.DeleteSchedules(ctx, s.cfg.Store, stale); err != nil {
+		s.storeErrors.Add(1)
+		s.cfg.Logger.Warn("deleting archived revisions", logger.Fields{"count": len(stale), "error": err.Error()})
+		return
+	}
+
+	s.purged.Add(int64(len(stale)))
 }
 
 func (s *Service) notify(sch *domain.JobSchedule) {
@@ -303,7 +361,8 @@ type Stats struct {
 	// StoreErrors counts failed storage operations (loads,
 	// syncs, claims, heartbeats, purges); each is retried.
 	StoreErrors int64
-	// Purged counts history records deleted (HistoryTTL).
+	// Purged counts history records deleted: by HistoryTTL, and
+	// archived revisions beyond HistoryRevisions.
 	Purged int64
 }
 

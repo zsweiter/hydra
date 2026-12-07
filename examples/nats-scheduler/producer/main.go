@@ -85,7 +85,8 @@ func main() {
 	}, "application/json", []byte(`{"user":"u-7","text":"your appointment is in 5 seconds"}`))
 
 	// Every 20s with a binary body (here a protobuf message):
-	// occurrences carry it byte for byte.
+	// occurrences carry it byte for byte. The scheduler never
+	// reads the data, whatever its format.
 	p.publish(ctx, "notification.billing", contract.Definition{
 		ID: "sub-9", Type: contract.TypeRRule, Rule: "FREQ=SECONDLY;INTERVAL=20",
 	}, "application/x-protobuf", []byte{0x0a, 0x05, 's', 'u', 'b', '-', '9', 0x10, 0xc6, 0x0f})

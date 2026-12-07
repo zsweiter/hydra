@@ -55,12 +55,32 @@ func MustNewID() ID {
 }
 
 func Parse(s string) (ID, error) {
-	parsed, err := ulid.Parse(s)
+	parsed, err := parseAny(s)
 	if err != nil {
 		return ID{}, err
 	}
 
 	return ID(parsed), nil
+}
+
+// parseAny decodes a ULID from the canonical 26-character
+// form, or from the 32-character hex form String, Value and
+// MarshalJSON produce. Parse must accept what the type encodes:
+// an ID that does not round trip corrupts lookups made from
+// persisted or serialized values.
+func parseAny(s string) (ulid.ULID, error) {
+	u, err := ulid.Parse(s)
+	if err == nil {
+		return u, nil
+	}
+	if len(s) == 32 {
+		if b, hexErr := hex.DecodeString(s); hexErr == nil {
+			var parsed ulid.ULID
+			copy(parsed[:], b)
+			return parsed, nil
+		}
+	}
+	return ulid.ULID{}, err
 }
 
 func MustParse(s string) ID {
@@ -95,7 +115,7 @@ func (id *ID) UnmarshalJSON(b []byte) error {
 		return err
 	}
 
-	parsed, err := ulid.Parse(s)
+	parsed, err := parseAny(s)
 	if err != nil {
 		return fmt.Errorf("invalid ULID: %w", err)
 	}
@@ -123,7 +143,7 @@ func (id *ID) Scan(value any) error {
 	switch v := value.(type) {
 
 	case string:
-		parsed, err := ulid.Parse(v)
+		parsed, err := parseAny(v)
 		if err != nil {
 			return fmt.Errorf("failed to parse ULID string: %w", err)
 		}
@@ -131,7 +151,7 @@ func (id *ID) Scan(value any) error {
 		return nil
 
 	case []byte:
-		parsed, err := ulid.Parse(string(v))
+		parsed, err := parseAny(string(v))
 		if err != nil {
 			return fmt.Errorf("failed to parse ULID bytes: %w", err)
 		}
@@ -148,7 +168,7 @@ func (id ID) Equals(other ID) bool {
 }
 
 func FromString(s string) (ID, error) {
-	parsed, err := ulid.Parse(s)
+	parsed, err := parseAny(s)
 	if err != nil {
 		return ID{}, err
 	}

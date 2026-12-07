@@ -9,7 +9,8 @@ import (
 )
 
 func TestConformance(t *testing.T) {
-	storagetest.Run(t, func(t *testing.T) storage.Storage { return newDB(t) })
+	storagetest.Run(t, func(t *testing.T) storage.Storage { return newDB(t) },
+		storagetest.SkipDeadLettersIf(schedulerOnly))
 }
 
 // On a file, reads go through the read-only pool: the suite
@@ -23,5 +24,5 @@ func TestConformanceFile(t *testing.T) {
 
 		t.Cleanup(func() { s.Close() })
 		return s
-	})
+	}, storagetest.SkipDeadLettersIf(schedulerOnly))
 }

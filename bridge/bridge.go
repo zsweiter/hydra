@@ -9,12 +9,14 @@
 // byte for byte); on every occurrence Deliver publishes it on
 // <subject>, with the same body and headers, a new id and time,
 // hydra* attributes, and no recurrence* attributes. Messages with no recurrence attribute are
-// ignored. The body is never read.
+// ignored.
 //
 // A definition has a lifecycle driven by recurrenceaction
 // (create, replace, pause, resume, cancel, delete): creates
 // are idempotent, a replacement archives the current revision,
 // and every revision and state change records a trace id.
+// put, patch and rollback change only the data, as a new
+// revision too. The body is read only to apply a patch.
 package bridge
 
 import (
@@ -129,6 +131,21 @@ func WithPrefix(prefix string) Option {
 	return func(b *Bridge) { b.prefix = prefix }
 }
 
+// DefaultMaxData is the largest body a bridge accepts, in
+// bytes: 1 MiB, the default max_payload of NATS. The broker
+// bounds the data that reaches it; this bound makes the bridge
+// itself safe with any transport, and guarantees a stored body
+// is publishable back as an occurrence.
+const DefaultMaxData = 1 << 20
+
+// WithMaxData sets the largest body the bridge accepts, in
+// bytes. A bigger body is discarded (term): the broker would
+// reject its occurrence on publish, leaving the schedule
+// retrying forever.
+func WithMaxData(n int) Option {
+	return func(b *Bridge) { b.maxData = n }
+}
+
 // WithLogger sets the logger.
 func WithLogger(l logger.Logger) Option {
 	return func(b *Bridge) { b.log = l }
@@ -141,6 +158,7 @@ type Bridge struct {
 	binding contract.Binding
 	names   occurrenceHeaders
 	prefix  string
+	maxData int
 	log     logger.Logger
 	now     func() time.Time
 	metrics Metrics
@@ -153,6 +171,7 @@ func New(pub Publisher, opts ...Option) *Bridge {
 		pub:     pub,
 		binding: contract.NATS,
 		prefix:  contract.DefinitionPrefix,
+		maxData: DefaultMaxData,
 		log:     logger.DefaultLogger,
 		now:     time.Now,
 	}

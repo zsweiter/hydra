@@ -92,7 +92,7 @@ const (
 // definitions. Names follow the CloudEvents rules: lowercase
 // letters and digits, at most 20 characters.
 const (
-	AttrAction   = "recurrenceaction"   // create (default), replace, pause, resume, cancel, delete
+	AttrAction   = "recurrenceaction"   // create (default), replace, pause, resume, cancel, delete, put, patch, rollback
 	AttrRecID    = "recurrenceid"       // required: the producer's stable id of the schedule
 	AttrRecType  = "recurrencetype"     // cron, rrule, interval, once
 	AttrRule     = "recurrencerule"     // expression, ISO 8601 interval, or once: RFC 3339 time or ISO 8601 delay
@@ -105,6 +105,10 @@ const (
 	AttrMisfire  = "recurrencemisfire"  // skip, run_once (default), catch_up
 	AttrPriority = "recurrencepriority" // integer, lower first
 	AttrTarget   = "recurrencetarget"   // subject or topic of the occurrences, default the definition's
+
+	// AttrRevisionTo is the revision whose data a rollback
+	// restores; default the one before the current.
+	AttrRevisionTo = "recurrencerevision"
 )
 
 // RecurrencePrefix starts every recurrence attribute.
@@ -128,7 +132,7 @@ func DefinitionSubject(subject string) string {
 var recurrenceAttrs = map[string]bool{
 	AttrAction: true, AttrRecID: true, AttrRecType: true, AttrRule: true, AttrOffset: true,
 	AttrJitter: true, AttrStart: true, AttrEnd: true, AttrCount: true, AttrTimezone: true,
-	AttrMisfire: true, AttrPriority: true, AttrTarget: true,
+	AttrMisfire: true, AttrPriority: true, AttrTarget: true, AttrRevisionTo: true,
 }
 
 // Hydra extension attributes, set by the scheduler on
@@ -148,6 +152,13 @@ const (
 	ActionResume  = "resume"
 	ActionCancel  = "cancel"
 	ActionDelete  = "delete"
+
+	// Data changes: they change the data of a schedule, the
+	// event body its occurrences carry, and nothing else (rule,
+	// progress, headers, state).
+	ActionPut      = "put"      // the body is the new data
+	ActionPatch    = "patch"    // the body is a JSON Merge Patch (RFC 7386) of the data
+	ActionRollback = "rollback" // the data of a former revision (AttrRevisionTo)
 )
 
 // Recurrence types of AttrRecType.
@@ -226,6 +237,10 @@ type Definition struct {
 	Misfire  string
 	Priority int
 	Target   string
+
+	// For rollback: the revision whose data is restored, 0 for
+	// the one before the current.
+	Revision int
 }
 
 // ChangesState reports whether the definition only changes the
@@ -233,6 +248,17 @@ type Definition struct {
 func (d *Definition) ChangesState() bool {
 	switch d.Action {
 	case ActionPause, ActionResume, ActionCancel, ActionDelete:
+		return true
+	}
+
+	return false
+}
+
+// ChangesData reports whether the definition only changes the
+// data of an existing schedule.
+func (d *Definition) ChangesData() bool {
+	switch d.Action {
+	case ActionPut, ActionPatch, ActionRollback:
 		return true
 	}
 
@@ -254,6 +280,12 @@ func (d Definition) Attributes() (map[string]string, error) {
 		attrs[AttrAction] = d.Action
 	}
 	if d.ChangesState() {
+		return attrs, nil
+	}
+	if d.ChangesData() {
+		if d.Revision != 0 {
+			attrs[AttrRevisionTo] = strconv.Itoa(d.Revision)
+		}
 		return attrs, nil
 	}
 
@@ -291,7 +323,8 @@ func (d Definition) Attributes() (map[string]string, error) {
 
 func (d *Definition) validate() error {
 	switch d.Action {
-	case ActionCreate, ActionReplace, ActionPause, ActionResume, ActionCancel, ActionDelete:
+	case ActionCreate, ActionReplace, ActionPause, ActionResume, ActionCancel, ActionDelete,
+		ActionPut, ActionPatch, ActionRollback:
 	default:
 		return fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrAction, d.Action)
 	}
@@ -301,6 +334,26 @@ func (d *Definition) validate() error {
 	// "#" separates a schedule from its archived revisions.
 	if strings.Contains(d.ID, "#") {
 		return fmt.Errorf("%w: %s must not contain '#'", ErrInvalid, AttrRecID)
+	}
+	// "|" joins subject and id into the schedule's key
+	// (scheduleKey); an id carrying it would collide with
+	// another schedule's key and shadow it.
+	if strings.Contains(d.ID, "|") {
+		return fmt.Errorf("%w: %s must not contain '|'", ErrInvalid, AttrRecID)
+	}
+	if d.Revision != 0 && d.Action != ActionRollback {
+		return fmt.Errorf("%w: %s is only for %s=%s", ErrInvalid, AttrRevisionTo, AttrAction, ActionRollback)
+	}
+	if d.Revision < 0 {
+		return fmt.Errorf("%w: %s must be positive", ErrInvalid, AttrRevisionTo)
+	}
+	if d.ChangesData() {
+		// Only the data: a rule here would be silently ignored.
+		if d.Type != "" || d.Rule != "" || d.Offset != 0 || d.Jitter != 0 || d.Start != nil || d.End != nil ||
+			d.Count != 0 || d.Timezone != "" || d.Misfire != "" || d.Priority != 0 || d.Target != "" {
+			return fmt.Errorf("%w: %s=%s changes only the data; send %s to change the rule", ErrInvalid, AttrAction, d.Action, ActionReplace)
+		}
+		return nil
 	}
 	if d.ChangesState() {
 		return nil
@@ -386,6 +439,12 @@ func ParseDefinition(attrs map[string]string) (*Definition, error) {
 		Misfire:  strings.ToLower(strings.TrimSpace(attrs[AttrMisfire])),
 		Target:   strings.TrimSpace(attrs[AttrTarget]),
 	}
+	// The key trims the id, so an id with surrounding
+	// whitespace would collide with its trimmed spelling and
+	// shadow the schedule another producer created with it.
+	if attrs[AttrRecID] != d.ID {
+		return nil, fmt.Errorf("%w: %s must not have surrounding whitespace", ErrInvalid, AttrRecID)
+	}
 	if d.Action == "" {
 		d.Action = ActionCreate
 	}
@@ -407,6 +466,9 @@ func ParseDefinition(attrs map[string]string) (*Definition, error) {
 		return nil, err
 	}
 	if d.Priority, err = optInt(attrs, AttrPriority); err != nil {
+		return nil, err
+	}
+	if d.Revision, err = optInt(attrs, AttrRevisionTo); err != nil {
 		return nil, err
 	}
 	if err := d.validate(); err != nil {

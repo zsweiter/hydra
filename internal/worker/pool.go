@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,16 @@ type Pool struct {
 	// in batches.
 	acks      chan string
 	ackerDone chan struct{}
+
+	// interrupter releases jobs whose data changed while they
+	// ran (nil when the store cannot). running holds how to stop
+	// the jobs this pool runs, and interrupted the jobs told so
+	// that are not running here (waiting in the channel, or on
+	// another instance), until a lease would have expired.
+	interrupter storage.RunningJobInterrupter
+	runMu       sync.Mutex
+	running     map[string]context.CancelCauseFunc
+	interrupted map[string]time.Time
 }
 
 // ackBatch caps how many jobs one AckJobs call acknowledges.
@@ -83,8 +94,12 @@ func NewPool(registry *Registry, s storage.Storage, cfg Config) *Pool {
 	}
 
 	chanSize := max(cfg.MaxWorkers*4, 16)
+	interrupter, _ := s.(storage.RunningJobInterrupter)
 
 	return &Pool{
+		interrupter:      interrupter,
+		running:          make(map[string]context.CancelCauseFunc),
+		interrupted:      make(map[string]time.Time),
 		registry:         registry,
 		storage:          s,
 		jobChan:          make(chan *domain.Job, chanSize),
@@ -215,7 +230,20 @@ func (p *Pool) processJob(job *domain.Job) {
 		}
 	}()
 
-	ctx := context.Background()
+	// Only jobs of a schedule can be interrupted: the others
+	// skip the cost of a cancellable context and its tracking.
+	ctx, cancel := context.Background(), context.CancelCauseFunc(func(error) {})
+	if p.interrupter != nil && job.ScheduleID != nil {
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		if p.track(job.ID, cancel) {
+			// Its data changed before it started: run it again,
+			// with the new data, instead of this one.
+			p.release(job)
+			return
+		}
+		defer p.untrack(job.ID)
+	}
 
 	worker := p.registry.Next(job.Queue)
 	if worker == nil {
@@ -229,13 +257,19 @@ func (p *Pool) processJob(job *domain.Job) {
 	// The heartbeat stops however the handler returns, a panic
 	// included: otherwise it would extend the lease forever.
 	err := func() error {
-		defer p.heartbeat(job.ID)()
+		defer p.heartbeat(job.ID, cancel)()
 		return worker(ctx, job)
 	}()
 
-	if err == nil {
+	switch {
+	case err == nil:
+		// Even if interrupted meanwhile: it completed, with the
+		// data it had.
 		p.acks <- job.ID
-	} else {
+	case errors.Is(context.Cause(ctx), storage.ErrInterrupted):
+		// Stopped because its data changed: not a failure.
+		p.release(job)
+	default:
 		result, _ := p.storage.FailJob(ctx, job, err)
 		if result.Action == storage.FailActionRetry && p.onRetry != nil {
 			p.onRetry(result.NextRunAt)
@@ -250,7 +284,7 @@ func (p *Pool) processJob(job *domain.Job) {
 //
 // It uses a timer rather than a goroutine per job: most jobs
 // finish long before their first extension is due.
-func (p *Pool) heartbeat(jobID string) func() {
+func (p *Pool) heartbeat(jobID string, cancel context.CancelCauseFunc) func() {
 	interval := p.leaseTTL / 3
 	h := &leaseHeartbeat{}
 	h.mu.Lock()
@@ -260,7 +294,10 @@ func (p *Pool) heartbeat(jobID string) func() {
 		if h.stopped {
 			return
 		}
-		p.storage.ExtendLease(context.Background(), jobID, p.leaseTTL)
+		if err := p.storage.ExtendLease(context.Background(), jobID, p.leaseTTL); errors.Is(err, storage.ErrInterrupted) {
+			// Its data changed on another instance.
+			cancel(storage.ErrInterrupted)
+		}
 		h.timer.Reset(interval)
 	})
 
@@ -271,6 +308,64 @@ func (p *Pool) heartbeat(jobID string) func() {
 		h.stopped = true
 		h.timer.Stop()
 		h.mu.Unlock()
+	}
+}
+
+// Interrupt stops the jobs given new data while they run (see
+// storage.RunningJobInterrupter): their context is cancelled
+// with cause storage.ErrInterrupted, and once their handler
+// returns an error they are released to run again with the new
+// data, without counting an attempt. A job not running here yet
+// is released when it would start. Jobs running on other
+// instances learn at their next lease extension.
+func (p *Pool) Interrupt(jobIDs []string) {
+	now := time.Now()
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	for id, at := range p.interrupted {
+		if now.Sub(at) > p.leaseTTL {
+			delete(p.interrupted, id)
+		}
+	}
+
+	for _, id := range jobIDs {
+		if cancel, ok := p.running[id]; ok {
+			cancel(storage.ErrInterrupted)
+		} else {
+			p.interrupted[id] = now
+		}
+	}
+}
+
+// track records a job starting, and reports whether it was
+// interrupted before.
+func (p *Pool) track(jobID string, cancel context.CancelCauseFunc) bool {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	if _, ok := p.interrupted[jobID]; ok {
+		delete(p.interrupted, jobID)
+		return p.interrupter != nil
+	}
+
+	p.running[jobID] = cancel
+	return false
+}
+
+func (p *Pool) untrack(jobID string) {
+	p.runMu.Lock()
+	delete(p.running, jobID)
+	p.runMu.Unlock()
+}
+
+// release puts an interrupted job back to run with its new data.
+// If that fails (its lease was lost meanwhile), the lease
+// expires and the job is recovered, with the new data too.
+func (p *Pool) release(job *domain.Job) {
+	if p.interrupter == nil {
+		return
+	}
+	if err := p.interrupter.ReleaseJob(context.Background(), job.ID); err == nil && p.onRetry != nil {
+		p.onRetry(time.Now())
 	}
 }
 
