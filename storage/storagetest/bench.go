@@ -105,9 +105,7 @@ func benchClaimAckParallel(b *testing.B, s storage.Storage) {
 
 	var wg sync.WaitGroup
 	for w := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for left.Load() > 0 {
 				leased, err := s.ClaimJobs(ctx, "bench", fmt.Sprint("w", w), 10, time.Minute)
 				if err != nil {
@@ -124,7 +122,7 @@ func benchClaimAckParallel(b *testing.B, s storage.Storage) {
 				}
 				left.Add(-int64(len(leased)))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

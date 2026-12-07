@@ -145,14 +145,14 @@ func TestHeaderTemplateBombs(t *testing.T) {
 		"1," + strings.Repeat("x", 1<<16), ";", "1,;", "0,0;0:a;0:b",
 	} {
 		h := bridge.Header{
-			"ce-specversion": {"1.0"},
-			"ce-id":          {fmt.Sprintf("evt-%d", i)},
-			"ce-source":      {"/tests/fuzz"},
-			"ce-type":        {"bomb"},
-			"ce-recurrenceid": {fmt.Sprintf("bomb-%d", i)},
+			"ce-specversion":    {"1.0"},
+			"ce-id":             {fmt.Sprintf("evt-%d", i)},
+			"ce-source":         {"/tests/fuzz"},
+			"ce-type":           {"bomb"},
+			"ce-recurrenceid":   {fmt.Sprintf("bomb-%d", i)},
 			"ce-recurrencetype": {"interval"},
 			"ce-recurrencerule": {"PT0.05S"},
-			"ce-x-bomb":      {bomb}, // attacker-controlled extra attribute
+			"ce-x-bomb":         {bomb}, // attacker-controlled extra attribute
 		}
 		m := bridge.Message{
 			Subject: "schedule.security.template",

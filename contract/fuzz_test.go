@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"maps"
 	"testing"
 	"time"
 )
@@ -60,9 +61,7 @@ func FuzzParseDefinition(f *testing.F) {
 		if err != nil {
 			t.Fatalf("valid definition does not re-encode: %v (%+v)", err, d)
 		}
-		for k, v := range map[string]string{AttrSpecVersion: SpecVersion, AttrID: "e", AttrSource: "/s", AttrType: "t"} {
-			a[k] = v
-		}
+		maps.Copy(a, map[string]string{AttrSpecVersion: SpecVersion, AttrID: "e", AttrSource: "/s", AttrType: "t"})
 		d2, err := ParseDefinition(a)
 		if err != nil {
 			t.Fatalf("round trip rejected: %v\nattrs %v", err, a)

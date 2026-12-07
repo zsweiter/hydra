@@ -383,9 +383,7 @@ func testClaimConcurrent(t *testing.T, s storage.Storage) {
 	won := make(map[string]int)
 	var wg sync.WaitGroup
 	for w := range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			claims := make([]storage.Claim, 20)
 			for i := range claims {
 				id := fmt.Sprintf("s%d", i)
@@ -404,7 +402,7 @@ func testClaimConcurrent(t *testing.T, s storage.Storage) {
 				}
 			}
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 

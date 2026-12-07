@@ -3,6 +3,7 @@ package logger
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 )
 
@@ -137,13 +138,9 @@ func (l *fmtLogger) Fatal(err error, fields ...Fields) {
 
 func (l *fmtLogger) With(fields Fields) Logger {
 	merged := make(Fields, len(l.fields)+len(fields))
-	for k, v := range l.fields {
-		merged[k] = v
-	}
+	maps.Copy(merged, l.fields)
 
-	for k, v := range fields {
-		merged[k] = v
-	}
+	maps.Copy(merged, fields)
 
 	return &fmtLogger{level: l.level, fields: merged}
 }

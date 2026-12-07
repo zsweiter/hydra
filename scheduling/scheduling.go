@@ -137,13 +137,11 @@ func (s *Service) Start(ctx context.Context) error {
 	st := s.sched.Stats()
 	s.cfg.Logger.Info("schedules loaded", logger.Fields{"loaded": st.Loaded, "backlog": st.Backlog, "shards": st.Shards})
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := s.sched.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.cfg.Logger.Error(err, logger.Fields{"component": "scheduler"})
 		}
-	}()
+	})
 
 	if s.cfg.SyncInterval > 0 {
 		cluster.Every(ctx, &s.wg, s.cfg.SyncInterval, func() {

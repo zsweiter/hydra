@@ -170,7 +170,7 @@ func TestStressReport(t *testing.T) {
 	var wg sync.WaitGroup
 	done := make(chan struct{})
 
-	for g := 0; g < 4; g++ {
+	for g := range 4 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()

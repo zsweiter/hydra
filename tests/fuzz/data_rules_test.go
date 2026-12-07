@@ -204,6 +204,7 @@ func pipelineWithBridge(t *testing.T, maxData int) *pipeline {
 	})
 	return &pipeline{t: t, b: b, pub: pub, store: store, svc: svc}
 }
+
 // TestHistoryRevisionsCap pins the retention policy: with a cap
 // of 3, older archives are deleted as new revisions are made,
 // the current schedule and its newest 3 archives remain, and a

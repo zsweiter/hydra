@@ -483,12 +483,12 @@ func getRange(expr string, r bounds) (uint64, error) {
 
 	var extra uint64
 
-	slashIdx := strings.IndexByte(expr, '/')
+	before, after, ok := strings.Cut(expr, "/")
 	rangePart := expr
 	stepStr := ""
-	if slashIdx >= 0 {
-		rangePart = expr[:slashIdx]
-		stepStr = expr[slashIdx+1:]
+	if ok {
+		rangePart = before
+		stepStr = after
 	}
 
 	dashIdx := strings.IndexByte(rangePart, '-')
@@ -519,7 +519,7 @@ func getRange(expr string, r bounds) (uint64, error) {
 		}
 	}
 
-	if slashIdx >= 0 {
+	if ok {
 		step, err = mustParseInt(stepStr)
 		if err != nil {
 			return 0, err

@@ -30,7 +30,8 @@ func (s *countingStore) LoadSchedulesLight(ctx context.Context, ids []string) ([
 // A schedule firing often is read in full once per revision;
 // a change saved elsewhere (another instance: no event here)
 // is read in full again and its new payload delivered.
-func TestPayloadCacheByRevision(t *testing.T) {	store := &countingStore{Storage: memory.New()}
+func TestPayloadCacheByRevision(t *testing.T) {
+	store := &countingStore{Storage: memory.New()}
 	ctx := context.Background()
 
 	sch := domain.NewJobSchedule("s1", "s1", []byte("v1"), domain.NewIntervalScheduleRule(20*time.Millisecond))

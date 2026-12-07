@@ -439,9 +439,9 @@ func TestManyQueuesConcurrent(t *testing.T) {
 	q.Start(ctx)
 	defer q.Stop(ctx)
 
-	for i := 0; i < nQueues; i++ {
+	for i := range nQueues {
 		qName := fmt.Sprintf("mq-%d", i)
-		for j := 0; j < nJobs; j++ {
+		for j := range nJobs {
 			q.Submit(ctx, qName, Job{
 				Name: fmt.Sprintf("job-%d-%d", i, j),
 				Data: []byte("data"),

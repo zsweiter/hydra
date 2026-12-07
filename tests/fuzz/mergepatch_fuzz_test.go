@@ -49,36 +49,36 @@ func FuzzMergePatch(f *testing.F) {
 // bombs. All must end in an error or a bounded result, never a
 // crash or a hang.
 func TestPatchBomb(t *testing.T) {
-		cases := map[string][]byte{
-			// encoding/json caps depth at 10000: over it must be an error.
-			"deep 20000":    []byte(buildNested(20000, "1")),
-			"deep 10001":    []byte(buildNested(10001, "1")),
-			"wide object":   []byte(wideObject(1_000_000)),
-			"huge array":    []byte(hugeArray(500_000)),
-			"number bomb":   []byte(`{"x":` + strings.Repeat("9", 10000) + `}`),
-			"exponent":      []byte(`{"x":1e999999}`),
-			"key injection": []byte(`{"__proto__":{"a":1},"constructor":null}`),
-			"nul key":       []byte("{\"\\u0000\":1}"),
-		}
-		for name, patch := range cases {
-			t.Run(name, func(t *testing.T) {
-				doc := []byte(`{"status":"ok","amount":1}`)
-				done := make(chan struct{})
-				var out []byte
-				var err error
-				go func() {
-					defer close(done)
-					out, err = mergepatch.Apply(doc, patch)
-				}()
-				select {
-				case <-done:
-					_ = out
-					_ = err // any error is fine; a crash or hang is not
-				case <-time.After(30 * time.Second):
-					t.Fatalf("patch bomb %q hung", name)
-				}
-			})
-		}
+	cases := map[string][]byte{
+		// encoding/json caps depth at 10000: over it must be an error.
+		"deep 20000":    []byte(buildNested(20000, "1")),
+		"deep 10001":    []byte(buildNested(10001, "1")),
+		"wide object":   []byte(wideObject(1_000_000)),
+		"huge array":    []byte(hugeArray(500_000)),
+		"number bomb":   []byte(`{"x":` + strings.Repeat("9", 10000) + `}`),
+		"exponent":      []byte(`{"x":1e999999}`),
+		"key injection": []byte(`{"__proto__":{"a":1},"constructor":null}`),
+		"nul key":       []byte("{\"\\u0000\":1}"),
+	}
+	for name, patch := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := []byte(`{"status":"ok","amount":1}`)
+			done := make(chan struct{})
+			var out []byte
+			var err error
+			go func() {
+				defer close(done)
+				out, err = mergepatch.Apply(doc, patch)
+			}()
+			select {
+			case <-done:
+				_ = out
+				_ = err // any error is fine; a crash or hang is not
+			case <-time.After(30 * time.Second):
+				t.Fatalf("patch bomb %q hung", name)
+			}
+		})
+	}
 }
 
 func wideObject(n int) []byte {

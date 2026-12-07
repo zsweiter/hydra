@@ -308,28 +308,22 @@ func (q *queue) Start(ctx context.Context) error {
 		return fmt.Errorf("start pool: %w", err)
 	}
 
-	q.wg.Add(1)
-	go func() {
-		defer q.wg.Done()
+	q.wg.Go(func() {
 		if err := q.dispatcher.Run(ctx); err != nil && err != context.Canceled {
 			q.cfg.Logger.Error(err, logger.Fields{"component": "dispatcher"})
 		}
-	}()
+	})
 
-	q.wg.Add(1)
-	go func() {
-		defer q.wg.Done()
+	q.wg.Go(func() {
 		if err := q.scheduler.Run(ctx); err != nil && err != context.Canceled {
 			q.cfg.Logger.Error(err, logger.Fields{"component": "scheduler"})
 		}
-	}()
+	})
 
 	if q.cfg.SyncInterval > 0 {
-		q.wg.Add(1)
-		go func() {
-			defer q.wg.Done()
+		q.wg.Go(func() {
 			q.syncLoop(ctx)
-		}()
+		})
 	}
 
 	if q.cfg.HistoryTTL > 0 {

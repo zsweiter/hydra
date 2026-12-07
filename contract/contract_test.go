@@ -2,6 +2,7 @@ package contract
 
 import (
 	"errors"
+	"maps"
 	"testing"
 	"time"
 )
@@ -151,9 +152,7 @@ func TestParseOccurrence(t *testing.T) {
 func TestParseDataChange(t *testing.T) {
 	base := func(rec map[string]string) map[string]string {
 		a := map[string]string{AttrSpecVersion: SpecVersion, AttrID: "e1", AttrSource: "/s", AttrType: "t", AttrRecID: "sub-1"}
-		for k, v := range rec {
-			a[k] = v
-		}
+		maps.Copy(a, rec)
 		return a
 	}
 

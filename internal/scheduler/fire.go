@@ -423,9 +423,7 @@ func (s *Scheduler) claim(ctx context.Context, firings []*firing) ([]bool, []err
 	var wg sync.WaitGroup
 	for lo := 0; lo < n; lo += size {
 		hi := min(lo+size, n)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			claims := make([]storage.Claim, hi-lo)
 			for i := range claims {
 				claims[i] = firings[lo+i].claim
@@ -438,7 +436,7 @@ func (s *Scheduler) claim(ctx context.Context, firings []*firing) ([]bool, []err
 					results[lo+i] = ok[i]
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

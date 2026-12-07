@@ -16,21 +16,21 @@ import (
 )
 
 type config struct {
-	transport       *transport
-	broker          brokerConfig
-	store           string
-	syncInterval    time.Duration
-	maxData         int
-	adminAddr       string
-	catchUpBatch    int
-	window          time.Duration
-	windowLimit     int
-	fireBatch       int
-	concurrency     int
-	historyTTL      time.Duration
+	transport        *transport
+	broker           brokerConfig
+	store            string
+	syncInterval     time.Duration
+	maxData          int
+	adminAddr        string
+	catchUpBatch     int
+	window           time.Duration
+	windowLimit      int
+	fireBatch        int
+	concurrency      int
+	historyTTL       time.Duration
 	historyRevisions int
-	shutdownTimeout time.Duration
-	pprofAddr       string
+	shutdownTimeout  time.Duration
+	pprofAddr        string
 }
 
 // defaultBrokerURL is the BROKER_URL used when unset.
