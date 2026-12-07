@@ -103,10 +103,19 @@ func (s *Storage) Stats(ctx context.Context) (storage.Stats, error) {
 		return st, err
 	}
 
+	// A scheduler-only build has no ha_dead_letters: the DLQ
+	// count is zero by construction.
+	dlq := int64(0)
+	if !schedulerOnly {
+		if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM ha_dead_letters`).Scan(&dlq); err != nil {
+			return st, err
+		}
+	}
+	st.DLQCount = dlq
+
 	err = s.pool.QueryRow(ctx, `SELECT
 		(SELECT COUNT(*) FROM ha_jobs WHERE status = 'scheduled'),
-		(SELECT COUNT(*) FROM ha_dead_letters),
-		(SELECT COUNT(*) FROM ha_leases)`).Scan(&st.ScheduledCount, &st.DLQCount, &st.LeaseCount)
+		(SELECT COUNT(*) FROM ha_leases)`).Scan(&st.ScheduledCount, &st.LeaseCount)
 	return st, err
 }
 

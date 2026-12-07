@@ -1,3 +1,9 @@
+//go:build !hydra_scheduler
+
+// This test drives the embedded hydra library, whose worker
+// pool reads ha_paused_queues: a scheduler-only build
+// (hydra_scheduler tag) carries no worker tables, so the
+// embedded library is not what such a build ships.
 package postgres
 
 import (

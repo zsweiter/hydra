@@ -357,6 +357,21 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 		return storage.FailResult{Action: storage.FailActionRetry, NextRunAt: nextRun}, nil
 	}
 
+	// A scheduler-only build has no dead letters: the delivery
+	// outbox retries forever (the producer fixes the schedule or
+	// cancels it), so an exhausted job goes back to pending for
+	// the next attempt instead of looking for a table that is
+	// not there.
+	if schedulerOnly {
+		if _, err := s.pool.Exec(ctx, `
+			WITH released AS (DELETE FROM ha_leases WHERE job_id = $2)
+			UPDATE ha_jobs SET status = 'pending', attempts = 0, updated_at = $1 WHERE id = $2`,
+			now.UnixMilli(), job.ID); err != nil {
+			return storage.FailResult{}, err
+		}
+		return storage.FailResult{Action: storage.FailActionRetry}, nil
+	}
+
 	if _, err := s.pool.Exec(ctx, `
 		WITH released AS (DELETE FROM ha_leases WHERE job_id = $1),
 		dead AS (UPDATE ha_jobs SET status = 'dead_letter', attempts = $2, updated_at = $3 WHERE id = $1)

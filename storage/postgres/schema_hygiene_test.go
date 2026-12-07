@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -14,20 +15,27 @@ import (
 func TestSchemaHygiene(t *testing.T) {
 	s := newDB(t)
 	rows, err := s.pool.Query(context.Background(), `
-		SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'ha\_%'
+		SELECT tablename FROM pg_tables
+		WHERE schemaname = ANY (current_schemas(true))
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
 
+	// Each test runs in its own schema (search_path), so the
+	// tables of the connection are the schema under test;
+	// filtering the prefix here keeps the query free of LIKE
+	// escaping.
 	var tables []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			t.Fatal(err)
 		}
-		tables = append(tables, name)
+		if strings.HasPrefix(name, "ha_") {
+			tables = append(tables, name)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)

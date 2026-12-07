@@ -131,7 +131,11 @@ func (s *Storage) Stats(ctx context.Context) (storage.Stats, error) {
 	}
 
 	_ = s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM ha_jobs WHERE status='scheduled'`).Scan(&st.ScheduledCount)
-	_ = s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM ha_dead_letters`).Scan(&st.DLQCount)
+	// A scheduler-only build has no ha_dead_letters: the DLQ
+	// count is zero by construction.
+	if !schedulerOnly {
+		_ = s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM ha_dead_letters`).Scan(&st.DLQCount)
+	}
 	_ = s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM ha_leases`).Scan(&st.LeaseCount)
 
 	return st, nil
