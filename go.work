@@ -13,12 +13,12 @@ use (
 	./tests/fuzz
 )
 
-replace github.com/zsweiter/hydra v0.2.6 => ./
+replace github.com/zsweiter/hydra v0.2.7 => ./
 
-replace github.com/zsweiter/hydra/broker/nats v0.2.6 => ./broker/nats
+replace github.com/zsweiter/hydra/broker/nats v0.2.7 => ./broker/nats
 
-replace github.com/zsweiter/hydra/storage/sqlite v0.2.6 => ./storage/sqlite
+replace github.com/zsweiter/hydra/storage/sqlite v0.2.7 => ./storage/sqlite
 
-replace github.com/zsweiter/hydra/storage/redis v0.2.6 => ./storage/redis
+replace github.com/zsweiter/hydra/storage/redis v0.2.7 => ./storage/redis
 
-replace github.com/zsweiter/hydra/storage/postgres v0.2.6 => ./storage/postgres
+replace github.com/zsweiter/hydra/storage/postgres v0.2.7 => ./storage/postgres

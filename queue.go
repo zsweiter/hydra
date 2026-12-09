@@ -237,6 +237,7 @@ func New(cfg Config) *queue {
 		ScaleDownIdle:    cfg.ScaleDownIdle,
 		ScaleUpThreshold: cfg.ScaleUpThreshold,
 		OnRetry:          func(_ time.Time) { disp.Signal() },
+		Logger:           cfg.Logger,
 	})
 
 	disp.SetJobChan(pool.JobChan())

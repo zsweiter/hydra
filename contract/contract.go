@@ -179,6 +179,22 @@ const (
 // ErrInvalid reports a definition that breaks the contract.
 var ErrInvalid = errors.New("invalid recurrence definition")
 
+// AttrError is an error caused by one attribute of a definition,
+// such as ErrInvalid for a rule that does not parse. Attr names
+// the attribute; errors.As finds it in a wrapped error.
+type AttrError struct {
+	Attr string
+	Err  error
+}
+
+func (e *AttrError) Error() string { return e.Err.Error() }
+func (e *AttrError) Unwrap() error { return e.Err }
+
+// NewAttrError returns err as caused by the attribute attr.
+func NewAttrError(attr string, err error) error {
+	return &AttrError{Attr: attr, Err: err}
+}
+
 // Event holds the core attributes of a CloudEvent.
 type Event struct {
 	ID          string // required, unique per event
@@ -326,32 +342,32 @@ func (d *Definition) validate() error {
 	case ActionCreate, ActionReplace, ActionPause, ActionResume, ActionCancel, ActionDelete,
 		ActionPut, ActionPatch, ActionRollback:
 	default:
-		return fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrAction, d.Action)
+		return NewAttrError(AttrAction, fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrAction, d.Action))
 	}
 	if strings.TrimSpace(d.ID) == "" {
-		return fmt.Errorf("%w: %s is required", ErrInvalid, AttrRecID)
+		return NewAttrError(AttrRecID, fmt.Errorf("%w: %s is required", ErrInvalid, AttrRecID))
 	}
 	// "#" separates a schedule from its archived revisions.
 	if strings.Contains(d.ID, "#") {
-		return fmt.Errorf("%w: %s must not contain '#'", ErrInvalid, AttrRecID)
+		return NewAttrError(AttrRecID, fmt.Errorf("%w: %s must not contain '#'", ErrInvalid, AttrRecID))
 	}
 	// "|" joins subject and id into the schedule's key
 	// (scheduleKey); an id carrying it would collide with
 	// another schedule's key and shadow it.
 	if strings.Contains(d.ID, "|") {
-		return fmt.Errorf("%w: %s must not contain '|'", ErrInvalid, AttrRecID)
+		return NewAttrError(AttrRecID, fmt.Errorf("%w: %s must not contain '|'", ErrInvalid, AttrRecID))
 	}
 	if d.Revision != 0 && d.Action != ActionRollback {
-		return fmt.Errorf("%w: %s is only for %s=%s", ErrInvalid, AttrRevisionTo, AttrAction, ActionRollback)
+		return NewAttrError(AttrRevisionTo, fmt.Errorf("%w: %s is only for %s=%s", ErrInvalid, AttrRevisionTo, AttrAction, ActionRollback))
 	}
 	if d.Revision < 0 {
-		return fmt.Errorf("%w: %s must be positive", ErrInvalid, AttrRevisionTo)
+		return NewAttrError(AttrRevisionTo, fmt.Errorf("%w: %s must be positive", ErrInvalid, AttrRevisionTo))
 	}
 	if d.ChangesData() {
 		// Only the data: a rule here would be silently ignored.
 		if d.Type != "" || d.Rule != "" || d.Offset != 0 || d.Jitter != 0 || d.Start != nil || d.End != nil ||
 			d.Count != 0 || d.Timezone != "" || d.Misfire != "" || d.Priority != 0 || d.Target != "" {
-			return fmt.Errorf("%w: %s=%s changes only the data; send %s to change the rule", ErrInvalid, AttrAction, d.Action, ActionReplace)
+			return NewAttrError(AttrAction, fmt.Errorf("%w: %s=%s changes only the data; send %s to change the rule", ErrInvalid, AttrAction, d.Action, ActionReplace))
 		}
 		return nil
 	}
@@ -362,25 +378,25 @@ func (d *Definition) validate() error {
 	switch d.Type {
 	case TypeCron, TypeRRule, TypeInterval:
 		if d.Rule == "" {
-			return fmt.Errorf("%w: %s is required", ErrInvalid, AttrRule)
+			return NewAttrError(AttrRule, fmt.Errorf("%w: %s is required", ErrInvalid, AttrRule))
 		}
 	case TypeOnce:
 	default:
-		return fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrRecType, d.Type)
+		return NewAttrError(AttrRecType, fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrRecType, d.Type))
 	}
 	switch d.Misfire {
 	case "", MisfireSkip, MisfireRunOnce, MisfireCatchUp:
 	default:
-		return fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrMisfire, d.Misfire)
+		return NewAttrError(AttrMisfire, fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrMisfire, d.Misfire))
 	}
 	if d.Count < 0 {
-		return fmt.Errorf("%w: %s must not be negative", ErrInvalid, AttrCount)
+		return NewAttrError(AttrCount, fmt.Errorf("%w: %s must not be negative", ErrInvalid, AttrCount))
 	}
 	if d.Jitter < 0 {
-		return fmt.Errorf("%w: %s must not be negative", ErrInvalid, AttrJitter)
+		return NewAttrError(AttrJitter, fmt.Errorf("%w: %s must not be negative", ErrInvalid, AttrJitter))
 	}
 	if d.Start != nil && d.End != nil && d.End.Before(*d.Start) {
-		return fmt.Errorf("%w: %s is before %s", ErrInvalid, AttrEnd, AttrStart)
+		return NewAttrError(AttrEnd, fmt.Errorf("%w: %s is before %s", ErrInvalid, AttrEnd, AttrStart))
 	}
 	return nil
 }
@@ -414,19 +430,19 @@ func Headers(b Binding, e Event, d Definition) (map[string]string, error) {
 // Binding.Attribute). Errors wrap ErrInvalid.
 func ParseDefinition(attrs map[string]string) (*Definition, error) {
 	if v := attrs[AttrSpecVersion]; v != SpecVersion {
-		return nil, fmt.Errorf("%w: %s %q, want %s", ErrInvalid, AttrSpecVersion, v, SpecVersion)
+		return nil, NewAttrError(AttrSpecVersion, fmt.Errorf("%w: %s %q, want %s", ErrInvalid, AttrSpecVersion, v, SpecVersion))
 	}
 	if strings.HasPrefix(strings.ToLower(attrs[AttrDataContentType]), StructuredContentType) {
-		return nil, fmt.Errorf("%w: structured mode is not supported, send a binary-mode CloudEvent", ErrInvalid)
+		return nil, NewAttrError(AttrDataContentType, fmt.Errorf("%w: structured mode is not supported, send a binary-mode CloudEvent", ErrInvalid))
 	}
 	for _, name := range []string{AttrID, AttrSource, AttrType} {
 		if attrs[name] == "" {
-			return nil, fmt.Errorf("%w: %s is required", ErrInvalid, name)
+			return nil, NewAttrError(name, fmt.Errorf("%w: %s is required", ErrInvalid, name))
 		}
 	}
 	for name := range attrs {
 		if strings.HasPrefix(name, RecurrencePrefix) && !recurrenceAttrs[name] {
-			return nil, fmt.Errorf("%w: unknown attribute %q", ErrInvalid, name)
+			return nil, NewAttrError(name, fmt.Errorf("%w: unknown attribute %q", ErrInvalid, name))
 		}
 	}
 
@@ -443,7 +459,7 @@ func ParseDefinition(attrs map[string]string) (*Definition, error) {
 	// whitespace would collide with its trimmed spelling and
 	// shadow the schedule another producer created with it.
 	if attrs[AttrRecID] != d.ID {
-		return nil, fmt.Errorf("%w: %s must not have surrounding whitespace", ErrInvalid, AttrRecID)
+		return nil, NewAttrError(AttrRecID, fmt.Errorf("%w: %s must not have surrounding whitespace", ErrInvalid, AttrRecID))
 	}
 	if d.Action == "" {
 		d.Action = ActionCreate
@@ -484,7 +500,7 @@ func optDuration(attrs map[string]string, name string) (time.Duration, error) {
 	}
 	d, err := ParseDuration(v)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %s: %v", ErrInvalid, name, err)
+		return 0, NewAttrError(name, fmt.Errorf("%w: %s: %v", ErrInvalid, name, err))
 	}
 	return d, nil
 }
@@ -496,7 +512,7 @@ func optTime(attrs map[string]string, name string) (*time.Time, error) {
 	}
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s must be RFC 3339: %v", ErrInvalid, name, err)
+		return nil, NewAttrError(name, fmt.Errorf("%w: %s must be RFC 3339: %v", ErrInvalid, name, err))
 	}
 	return &t, nil
 }
@@ -508,7 +524,7 @@ func optInt(attrs map[string]string, name string) (int, error) {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %s must be an integer", ErrInvalid, name)
+		return 0, NewAttrError(name, fmt.Errorf("%w: %s must be an integer", ErrInvalid, name))
 	}
 	return n, nil
 }

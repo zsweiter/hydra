@@ -18,6 +18,7 @@ type counters struct {
 	stalled   atomic.Int64 // a gauge: schedules failing for stallAfter attempts
 
 	storeErrors atomic.Int64
+	rezoned     atomic.Int64
 }
 
 // storeError counts and logs a failed storage operation.
@@ -48,6 +49,11 @@ type Stats struct {
 	// StoreErrors counts failed storage operations (loads,
 	// syncs, claims); each is retried.
 	StoreErrors int64
+
+	// Rezoned counts schedules whose stored NextRunAt was no
+	// longer an occurrence of their rule in its zone, and fired
+	// at the one replacing it (see rule.Rezone).
+	Rezoned int64
 }
 
 // Stats returns the current scheduler figures. Safe to call
@@ -72,5 +78,6 @@ func (s *Scheduler) Stats() Stats {
 		Stalled:   s.stats.stalled.Load(),
 
 		StoreErrors: s.stats.storeErrors.Load(),
+		Rezoned:     s.stats.rezoned.Load(),
 	}
 }

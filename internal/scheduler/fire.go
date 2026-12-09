@@ -301,7 +301,11 @@ func (s *Scheduler) prepare(entry *HeapEntry, sch *domain.JobSchedule, now time.
 	entry.GeneratedJobs = sch.GeneratedJobs
 
 	claimTime := time.Unix(0, entry.ClaimNanos)
-	jobs, next, behind := s.occurrences(entry, sch, claimTime, now)
+	occurrence := claimTime
+	if entry.rezoned {
+		occurrence = time.Unix(0, entry.NextRunNanos)
+	}
+	jobs, next, behind := s.occurrences(entry, sch, occurrence, now)
 
 	return s.alloc.firing(firing{
 		entry:  entry,
@@ -497,6 +501,7 @@ func (s *Scheduler) advance(entry *HeapEntry, next time.Time, generated int, beh
 
 	entry.NextRunNanos = next.UnixNano()
 	entry.ClaimNanos = entry.NextRunNanos
+	entry.rezoned = false
 
 	switch {
 	case behind:

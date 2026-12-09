@@ -137,6 +137,7 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	gauge("hydra_schedules_loaded", "Schedules held in memory (due within the window).", float64(st.Loaded))
 	gauge("hydra_catchup_backlog", "Catch-up schedules still replaying missed occurrences.", float64(st.Backlog))
 	gauge("hydra_shards_owned", "Schedule shards owned by this instance.", float64(st.Shards))
+	counter("hydra_schedules_rezoned_total", "Schedules whose stored next occurrence no longer matched their zone's rules (a tzdata update) and fired at the corrected one.", st.Rezoned)
 	counter("hydra_history_purged_total", "History records deleted: ended, cancelled and archived schedules after HISTORY_TTL, and archived revisions beyond HISTORY_REVISIONS.", st.Purged)
 
 	fmt.Fprintf(&b, "# HELP hydra_store_errors_total Failed store operations, retried: definitions not stored (consumer) or schedules not loaded, claimed or synced (scheduler).\n"+

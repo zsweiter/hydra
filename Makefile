@@ -1,5 +1,5 @@
 .PHONY: help fmt lint fix test test-all test-integration bench bench-stores loadtest \
-	fuzz e2e e2e-redis e2e-cluster bench-save bench-compare \
+	fuzz e2e e2e-redis e2e-cluster e2e-ackflow bench-scheduler bench-save bench-compare \
 	scheduler scheduler-binaries scheduler-images clean
 
 MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra-scheduler contract/cetest examples
@@ -7,7 +7,7 @@ MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra
 # hydra-scheduler build settings. One binary and image per store
 # (redis also covers Valkey and Dragonfly). aarch64 is arm64 in
 # Go and Docker platform names.
-VERSION    ?= 0.2.6
+VERSION    ?= 0.2.7
 IMAGE      ?= hydra-scheduler
 STORES     ?= sqlite redis postgres
 PLATFORMS  ?= linux/amd64,linux/arm64
@@ -131,6 +131,15 @@ e2e-redis:
 # Three instances on Valkey, one killed when the peak is due.
 e2e-cluster:
 	E2E_STORE=redis E2E_INSTANCES=3 E2E_KILL=1 scripts/e2e.sh
+# A producer and a consumer that acks, naks and terminates, with
+# zones, on SQLite (examples/ackflow).
+e2e-ackflow:
+	scripts/e2e-ackflow.sh
+# The scheduler binary on NATS with each store: a peak, a
+# sustained load and calendar rules (scripts/bench-scheduler.sh,
+# about 70 minutes).
+bench-scheduler:
+	scripts/bench-scheduler.sh
 
 # Benchmarks of the engine, compared with benchstat.
 BENCH_PKGS  := ./internal/... ./bridge/ ./contract/

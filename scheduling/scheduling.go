@@ -246,6 +246,24 @@ func Validate(r domain.ScheduleRule) error {
 	return rule.Validate(r)
 }
 
+// ErrZoneConflict reports a rule whose expression names a zone
+// other than its Timezone (see NormalizeZone).
+var ErrZoneConflict = rule.ErrZoneConflict
+
+// ErrStartConflict reports an RRULE whose DTSTART differs from
+// the rule's StartAt (see NormalizeZone).
+var ErrStartConflict = rule.ErrStartConflict
+
+// NormalizeZone settles the zone of a rule given both in its
+// Timezone and in its expression (an RRULE DTSTART, a cron
+// CRON_TZ): a zone only in the expression becomes Timezone, two
+// different ones are ErrZoneConflict, and an RRULE DTSTART or
+// UNTIL without a zone is rewritten in Timezone. Call it on a
+// rule received, before Validate.
+func NormalizeZone(r domain.ScheduleRule) (domain.ScheduleRule, error) {
+	return rule.NormalizeZone(r)
+}
+
 // Save stores prepared schedules in one round trip and makes
 // the scheduler pick them up. It returns one error per schedule
 // (nil, or storage.ErrStaleVersion when a newer version is
@@ -362,6 +380,10 @@ type Stats struct {
 	// Purged counts history records deleted: by HistoryTTL, and
 	// archived revisions beyond HistoryRevisions.
 	Purged int64
+	// Rezoned counts schedules whose stored next occurrence was
+	// computed with other zone data (a tzdata update) and fired
+	// at the one replacing it.
+	Rezoned int64
 }
 
 // Stats returns the current figures. Safe to call from any
@@ -374,5 +396,6 @@ func (s *Service) Stats() Stats {
 		Retried: st.Retried, Stalled: st.Stalled,
 		StoreErrors: st.StoreErrors + s.storeErrors.Load(),
 		Purged:      s.purged.Load(),
+		Rezoned:     st.Rezoned,
 	}
 }

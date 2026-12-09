@@ -210,7 +210,13 @@ func run(ctx context.Context, log logger.Logger) error {
 		go servePprof(ctx, cfg.pprofAddr, log)
 	}
 
+	tzSource, tzVersion := tzdataSource()
+	if tzSource == "none" {
+		log.Warn("no zone database: rules with a timezone other than UTC are rejected; build with -tags timetzdata or set ZONEINFO", logger.Fields{"event": "tzdata_missing"})
+	}
+
 	log.Info("hydra-scheduler started", logger.Fields{
+		"tzdata": tzSource, "tzdata_version": tzVersion,
 		"version": version, "transport": cfg.transport.name, "sources": cfg.broker.sources,
 		"prefix": cfg.broker.prefix, "group": cfg.broker.group, "max_data": cfg.maxData,
 		"sync_interval": cfg.syncInterval.String(), "history_ttl": cfg.historyTTL.String(),

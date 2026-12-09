@@ -1,11 +1,139 @@
 # Changelog
 
-Each round of improvements bumps the patch version. Both
+Fixes bump the patch version, new features the minor. Both
 targets ship from the same engine and are listed together:
 **hydra-scheduler** (the CloudEvents scheduler in front of a
 broker: `cmd/hydra-scheduler`, `bridge`, `broker/nats`) and the
 **self-hosted queue** (package `hydra`: queues, schedules and
 worker pools).
+
+## 0.2.7
+
+Zones: a schedule's zone named in two places no longer
+disagrees in silence, daylight saving changes neither lose nor
+repeat occurrences, and a zone database update moves the
+occurrences already planned. The logs show what happens.
+
+### Changed
+
+- Zones: a rule can name its zone in the rule itself (an RRULE
+  `DTSTART;TZID=…` or `DTSTART …Z`, a cron `CRON_TZ=`/`TZ=`)
+  as well as in `recurrencetimezone` or `WithTimezone`. Until
+  now the rule's zone won and the other was stored anyway, so
+  the schedule showed one zone and ran in another. Now, when a
+  rule is received:
+    - **One zone, in the rule:** it becomes the schedule's
+      timezone.
+    - **Two different zones:** the definition is discarded
+      (contract error on `recurrencetimezone`), and
+      `UpsertSchedule` fails with `hydra.ErrZoneConflict`.
+      **Migration:** producers sending both must drop one or
+      make them agree.
+    - **A `DTSTART` or `UNTIL` without zone** (RFC 5545 local
+      time) is read in the schedule's timezone; rrule-go read it
+      in UTC. The rule is stored with the zone spelled out
+      (`DTSTART;TZID=…`, `UNTIL=…Z`).
+    - **A `recurrencestart` (`WithStartAt`) other than the
+      RRULE's `DTSTART`** is discarded (contract error on
+      `recurrencestart`); `UpsertSchedule` fails with
+      `hydra.ErrStartConflict`. Until now `DTSTART` won in
+      silence.
+    - **`Local`** (the host's zone, different on each host) is
+      refused anywhere: name an IANA zone or `UTC`.
+    - **Stored schedules** keep their rule as stored: only rules
+      received from now on are settled this way.
+
+### Fixed
+
+- Daylight saving (cron and RRULE in a zone with it), as RFC
+  5545 reads local times:
+    - **A local time that does not exist** (clocks forward:
+      00:30 in Santiago on the first day of summer time) fired
+      no occurrence that day; a daily RRULE lost the whole day
+      (23:30 too). It now fires once, at the instant it would
+      have had (01:30 summer time).
+    - **A local time that exists twice** (clocks back: 23:30 in
+      Santiago on the first day of winter time) fired twice
+      with cron. It now fires once, the first.
+    - Every other time is unchanged: 08:00 is 08:00 in summer
+      and winter. Next costs the same (measured: cron 0.63 µs,
+      RRULE 3.2 µs a call in Santiago, against 0.64 and 3.9 µs).
+- Redis/Valkey: after a bulk import (a million definitions),
+  the scheduler stopped firing. Its periodic sync read every
+  schedule changed since the last one in one reply and one
+  pipeline of reads, which outlasted the write timeout; the
+  sync failed every few seconds without moving forward, and
+  held the scheduler's loop. The changed index is now read in
+  pages of 4096 (by score, so a schedule saved again meanwhile
+  is not skipped) and the schedules in chunks of as many.
+  SQLite and Postgres were not affected (their query has a
+  limit).
+- Zone database updates: a stored next occurrence is an instant
+  computed with the zone rules of its day. When they change (a
+  country drops or moves daylight saving, and the binary or
+  `ZONEINFO` brings the new rules), it pointed to the wrong
+  local time until the following occurrence. When a schedule
+  loads, a next occurrence that is no longer one of its rule's
+  fires at the nearest one (within 3 hours, never before the
+  last run) instead, logged at `info` (`event:
+schedule_rezoned`) and counted in
+  `hydra_schedules_rezoned_total`. No storage change: the
+  check costs one Next on load (0.5 µs cron, 2 µs RRULE), none
+  per occurrence. It also settles occurrences planned before
+  the daylight saving fix above. An occurrence moved earlier
+  fires when its stored time loads, late by the change, under
+  its misfire policy.
+- Logs (hydra-scheduler):
+    - A definition breaking the contract (a rule that does not
+      parse, a bad or conflicting zone, a target or body
+      rejected) is logged at `error` instead of `warn`, with
+      `event: definition_invalid`, the `attribute` at fault when
+      known, and what it asked (`recurrence_id`, `action`,
+      `type`, `rule` and `timezone`, cut to 256 bytes; never its
+      data).
+    - Every change of a schedule (registered, paused, resumed,
+      cancelled, deleted, data changed) is logged at `info`
+      instead of `debug`, with its subject, action, type and
+      rule. Duplicates stay at `debug`.
+    - A stored rule that no longer compiles is logged at `error`
+      (`event: rule_uncompilable`), once per revision instead of
+      as a warning on every load.
+- hydra-scheduler logs at start where its zone database comes
+  from and its version (`tzdata`: `ZONEINFO=…`, `system …`,
+  `embedded`; `tzdata_version`), and warns when there is none.
+  Documented: `ZONEINFO` takes a newer database without a new
+  image; intervals drift against the clock when it changes
+  (use cron or RRULE for clock times).
+- The `definition registered` log shows the zone the schedule
+  runs in, the one adopted from the rule included.
+- Logs (queue): dead letters at `warn`, handler panics at
+  `error` with their stack, failures to record a job's outcome
+  and to release an interrupted job at `error`, data changes at
+  `info`. The worker pool had no logger before.
+
+### Added
+
+- `scheduling.NormalizeZone`, `scheduling.ErrZoneConflict`,
+  `scheduling.ErrStartConflict`, `hydra.ErrZoneConflict` and
+  `hydra.ErrStartConflict`.
+- `Rezoned` in `scheduling.Stats`; metric
+  `hydra_schedules_rezoned_total`.
+- `make bench-scheduler` (`scripts/bench-scheduler.sh`,
+  `examples/sustain`): the release binary on a real NATS with
+  each store, under a peak (100,000 due at the same second) and
+  a sustained load (1,000,000 intervals, 3,333 occurrences a
+  second) and calendar rules (`examples/rules`: 200,000 cron
+  with offset and RRULE, floating DTSTART included, in 8 zones
+  with whole, half and three-quarter hour offsets, each
+  occurrence checked against the second it must have); reports ingest, delivery rate, lateness, losses,
+  repeats, CPU, memory and store size.
+- `make e2e-ackflow` (`examples/ackflow`): a producer and a
+  consumer that acks, naks, naks with delay, leaves unanswered
+  and terminates occurrences, plus the zone rules, against a
+  throwaway NATS with SQLite, run with `go run`.
+- `contract.AttrError`: a contract error naming the attribute
+  at fault (`errors.As`).
+- `hydra.DataOp` and `hydra.DataApply` have a `String` method.
 
 ## 0.2.6
 

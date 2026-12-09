@@ -46,6 +46,12 @@ type HeapEntry struct {
 	// waits to be retried.
 	ClaimNanos int64
 
+	// rezoned marks NextRunNanos as the occurrence that replaces
+	// ClaimNanos, a NextRunAt stored with other zone data (see
+	// rule.Rezone): it fires at NextRunNanos, and its claim
+	// still expects ClaimNanos.
+	rezoned bool
+
 	// pending is a claim whose storage write failed. It is
 	// retried as is: its occurrences were already delivered
 	// (directly) or have job IDs, so a retry neither delivers

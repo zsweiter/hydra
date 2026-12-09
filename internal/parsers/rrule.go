@@ -93,7 +93,13 @@ func newRRuleSchedule(r *rrule.RRule) RRuleSchedule {
 // HasDTStart reports whether an RRULE expression carries
 // its own DTSTART anchor.
 func HasDTStart(pattern string) bool {
-	return strings.Contains(strings.ToUpper(pattern), "DTSTART")
+	e, err := SplitRRule(pattern)
+	if err != nil {
+		// A shape rrule-go may still take: keep its anchor.
+		return strings.Contains(strings.ToUpper(pattern), "DTSTART")
+	}
+
+	return e.DTStart != ""
 }
 
 // WithDTStart anchors the rule at dt. Without an anchor,

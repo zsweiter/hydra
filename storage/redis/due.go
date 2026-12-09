@@ -9,6 +9,7 @@ import (
 
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/zsweiter/hydra/domain"
@@ -54,9 +55,7 @@ func (s *Storage) LoadDueSchedules(ctx context.Context, q storage.DueQuery) ([]*
 	if !q.ChangedSince.IsZero() {
 		// Few schedules change between syncs: read them from the
 		// changed index rather than the whole window.
-		ids, err := s.rdb.ZRangeByScore(ctx, s.k.changed(), &redis.ZRangeBy{
-			Min: "(" + strconv.FormatInt(q.ChangedSince.UnixMilli(), 10), Max: "+inf",
-		}).Result()
+		ids, err := s.changedSince(ctx, q.ChangedSince)
 		if err != nil {
 			return nil, err
 		}
@@ -125,13 +124,77 @@ func (s *Storage) LoadDueSchedules(ctx context.Context, q storage.DueQuery) ([]*
 // loadDue reads the given schedules without payload and keeps
 // those matching q, earliest first, up to q.Limit.
 func (s *Storage) loadDue(ctx context.Context, ids []string, q storage.DueQuery) ([]*domain.JobSchedule, error) {
-	schs, err := s.hmgetSchedules(ctx, ids, lightFields)
-	if err != nil {
-		return nil, err
+	// In chunks: a pipeline of a million reads outlasts the
+	// write timeout, and only the due ones are kept.
+	var result []*domain.JobSchedule
+	for chunk := range slices.Chunk(ids, changedPage) {
+		schs, err := s.hmgetSchedules(ctx, chunk, lightFields)
+		if err != nil {
+			return nil, err
+		}
+		for _, sch := range schs {
+			if dueMatches(sch, q) {
+				result = append(result, sch)
+			}
+		}
 	}
-	result := slices.DeleteFunc(schs, func(sch *domain.JobSchedule) bool { return !dueMatches(sch, q) })
 	sortDue(result)
 	return page(result, 0, q.Limit), nil
+}
+
+// changedPage is how many changed schedules are read at once.
+const changedPage = 4096
+
+// changedSince returns the IDs in the changed index saved after
+// since. After a bulk import every schedule changed: the index
+// is read in pages, so no reply grows with it, by score rather
+// than by offset, so a schedule saved again meanwhile (moved to
+// the end) does not shift the rest past the cursor.
+func (s *Storage) changedSince(ctx context.Context, since time.Time) ([]string, error) {
+	var ids []string
+	seen := make(map[string]struct{})
+	add := func(zs []redis.Z) {
+		for _, z := range zs {
+			id := z.Member.(string)
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	min := "(" + strconv.FormatInt(since.UnixMilli(), 10)
+	for {
+		zs, err := s.rdb.ZRangeArgsWithScores(ctx, redis.ZRangeArgs{
+			Key: s.k.changed(), ByScore: true, Start: min, Stop: "+inf", Count: changedPage,
+		}).Result()
+		if err != nil {
+			return nil, err
+		}
+		add(zs)
+		if len(zs) < changedPage {
+			return ids, nil
+		}
+		last := strconv.FormatFloat(zs[len(zs)-1].Score, 'f', -1, 64)
+		if zs[0].Score == zs[len(zs)-1].Score {
+			// A whole page saved in the same millisecond: read
+			// that millisecond by offset, then go past it.
+			for off := int64(changedPage); ; off += changedPage {
+				more, err := s.rdb.ZRangeArgsWithScores(ctx, redis.ZRangeArgs{
+					Key: s.k.changed(), ByScore: true, Start: last, Stop: last, Offset: off, Count: changedPage,
+				}).Result()
+				if err != nil {
+					return nil, err
+				}
+				add(more)
+				if len(more) < changedPage {
+					break
+				}
+			}
+			min = "(" + last
+			continue
+		}
+		min = last // the last millisecond again: some of it may be past the page
+	}
 }
 
 // maxDuePage bounds the entries read from one shard in one

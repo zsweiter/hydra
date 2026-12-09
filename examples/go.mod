@@ -2,7 +2,7 @@ module github.com/zsweiter/hydra/examples
 
 go 1.27.3
 
-require github.com/zsweiter/hydra v0.2.6
+require github.com/zsweiter/hydra v0.2.7
 
 require (
 	github.com/klauspost/compress v1.20.0 // indirect

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
+	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
 )
 
@@ -35,6 +37,7 @@ type Pool struct {
 	scaleUpThreshold float64
 	bufCap           int
 	onRetry          func(nextRunAt time.Time)
+	log              logger.Logger
 	stopChan         chan struct{}
 	wg               sync.WaitGroup
 
@@ -73,6 +76,10 @@ type Config struct {
 	// for retry. The nextRunAt is the time the job will be
 	// eligible for claiming again.
 	OnRetry func(nextRunAt time.Time)
+
+	// Logger reports dead letters, handler panics and failures
+	// to record a job's outcome. Default: none.
+	Logger logger.Logger
 }
 
 // NewPool creates an elastic worker pool.
@@ -93,6 +100,10 @@ func NewPool(registry *Registry, s storage.Storage, cfg Config) *Pool {
 		cfg.ScaleUpThreshold = 0.25
 	}
 
+	if cfg.Logger == nil {
+		cfg.Logger = logger.Nop()
+	}
+
 	chanSize := max(cfg.MaxWorkers*4, 16)
 	interrupter, _ := s.(storage.RunningJobInterrupter)
 
@@ -110,6 +121,7 @@ func NewPool(registry *Registry, s storage.Storage, cfg Config) *Pool {
 		scaleUpThreshold: cfg.ScaleUpThreshold,
 		bufCap:           chanSize,
 		onRetry:          cfg.OnRetry,
+		log:              cfg.Logger,
 		stopChan:         make(chan struct{}),
 		acks:             make(chan string, ackBatch*4),
 		ackerDone:        make(chan struct{}),
@@ -223,10 +235,10 @@ func (p *Pool) processJob(job *domain.Job) {
 	defer func() {
 		if r := recover(); r != nil {
 			err := fmt.Errorf("panic in handler: %v", r)
-			result, _ := p.storage.FailJob(context.Background(), job, err)
-			if result.Action == storage.FailActionRetry && p.onRetry != nil {
-				p.onRetry(result.NextRunAt)
-			}
+			fields := jobFields(job, err)
+			fields["stack"] = string(debug.Stack())
+			p.log.Error(err, fields)
+			p.fail(context.Background(), job, err)
 		}
 	}()
 
@@ -247,10 +259,7 @@ func (p *Pool) processJob(job *domain.Job) {
 
 	worker := p.registry.Next(job.Queue)
 	if worker == nil {
-		result, _ := p.storage.FailJob(ctx, job, errNoHandler)
-		if result.Action == storage.FailActionRetry && p.onRetry != nil {
-			p.onRetry(result.NextRunAt)
-		}
+		p.fail(ctx, job, errNoHandler)
 		return
 	}
 
@@ -270,11 +279,36 @@ func (p *Pool) processJob(job *domain.Job) {
 		// Stopped because its data changed: not a failure.
 		p.release(job)
 	default:
-		result, _ := p.storage.FailJob(ctx, job, err)
-		if result.Action == storage.FailActionRetry && p.onRetry != nil {
+		p.fail(ctx, job, err)
+	}
+}
+
+// fail records a failed attempt of job, with cause: retried, or
+// dead-lettered.
+func (p *Pool) fail(ctx context.Context, job *domain.Job, cause error) {
+	result, err := p.storage.FailJob(ctx, job, cause)
+	switch {
+	case err != nil:
+		// Its lease stays until it expires, and the job is
+		// recovered then.
+		p.log.Error(fmt.Errorf("record failure of job %s: %w", job.ID, err), jobFields(job, cause))
+	case result.Action == storage.FailActionRetry:
+		if p.onRetry != nil {
 			p.onRetry(result.NextRunAt)
 		}
+	case result.Action == storage.FailActionDeadLetter:
+		p.log.Warn("job dead-lettered", jobFields(job, cause))
 	}
+}
+
+// jobFields describes job and why it failed for the log.
+func jobFields(job *domain.Job, cause error) logger.Fields {
+	fields := logger.Fields{"job": job.ID, "queue": string(job.Queue), "attempts": job.Attempts, "error": cause.Error()}
+	if job.ScheduleID != nil {
+		fields["schedule"] = *job.ScheduleID
+	}
+
+	return fields
 }
 
 // heartbeat extends the lease of a running job every third of
@@ -364,7 +398,15 @@ func (p *Pool) release(job *domain.Job) {
 	if p.interrupter == nil {
 		return
 	}
-	if err := p.interrupter.ReleaseJob(context.Background(), job.ID); err == nil && p.onRetry != nil {
+	if err := p.interrupter.ReleaseJob(context.Background(), job.ID); err != nil {
+		// Its lease stays until it expires, and the job is
+		// recovered then, with the new data too.
+		p.log.Error(fmt.Errorf("release interrupted job %s: %w", job.ID, err), logger.Fields{"job": job.ID, "queue": string(job.Queue)})
+		return
+	}
+
+	p.log.Debug("job interrupted: its data changed, running it again", logger.Fields{"job": job.ID, "queue": string(job.Queue)})
+	if p.onRetry != nil {
 		p.onRetry(time.Now())
 	}
 }

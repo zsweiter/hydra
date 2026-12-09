@@ -314,13 +314,20 @@ Any rule can be refined:
 
 | Option      | What it does                                                          |
 | ----------- | --------------------------------------------------------------------- |
-| timezone    | rules follow a zone (`America/Santiago`), daylight saving included    |
+| timezone    | a zone (`America/Santiago`), DST included; or the rule's own TZID     |
 | start / end | only between two dates                                                |
 | count       | stop after so many occurrences                                        |
 | offset      | move every occurrence: `-PT5M` is five minutes early                  |
 | jitter      | spread occurrences a little, so thousands at 9:00 do not land at once |
 | priority    | which go first when many are due together                             |
 | target      | send occurrences somewhere other than the default destination         |
+
+Cron and RRULE times are local times: `0 8 * * *` in `America/Santiago` is
+08:00 in summer and in winter. On the day the clocks go forward, a time that
+does not exist (00:30) fires once at the instant it would have had; when they
+go back, a time that repeats fires once. An `interval` is a duration, so
+`PT24H` drifts an hour against the clock when it changes: use cron or RRULE for
+clock times. See [the contract](CONTRACT.md#recurrence-attributes).
 
 ## Managing a schedule
 
@@ -421,6 +428,14 @@ broker accepts the occurrence.
 publishing and before writing it down. Each occurrence has a fixed id, so NATS
 drops the repeat within its duplicate window. Consumers should still treat the
 id as the key and ignore one they have already handled.
+
+**A country changed its daylight saving rules.** hydra embeds the zone
+database of its Go release, and logs at start which one it uses (`tzdata`,
+`tzdata_version`). To take a newer one without a new image, mount it and set
+`ZONEINFO` (for example `-v /usr/share/zoneinfo:/zoneinfo:ro -e
+ZONEINFO=/zoneinfo`). Occurrences already planned with the old rules move to
+the corrected time when they load; `hydra_schedules_rezoned_total` counts
+them.
 
 **Stopping cleanly.** On a normal stop (`SIGTERM`), hydra finishes what it is
 doing (up to 5 seconds by default) before leaving, so a planned deploy does

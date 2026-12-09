@@ -3,6 +3,7 @@ package scheduler
 import (
 	"container/heap"
 	"context"
+	"fmt"
 
 	"time"
 
@@ -30,6 +31,7 @@ func (s *Scheduler) pushLocked(entry *HeapEntry, backlog bool) {
 	} else {
 		heap.Push(s.heap, entry)
 	}
+
 	s.entries[entry.ScheduleID] = entry
 }
 
@@ -39,6 +41,7 @@ func (s *Scheduler) removeLocked(scheduleID string) {
 	if !ok {
 		return
 	}
+
 	delete(s.entries, scheduleID)
 	if entry.inBacklog {
 		heap.Remove(s.backlog, entry.Index)
@@ -68,11 +71,38 @@ func (s *Scheduler) compile(sch *domain.JobSchedule) (domain.CompiledSchedule, b
 	c, err := rule.Compile(sch.Rule)
 	if err != nil {
 		// A stored rule that no longer parses (e.g. a zone
-		// removed from tzdata): the schedule is left alone.
-		s.log.Warn("skipping schedule with invalid rule", logger.Fields{"schedule": sch.ID, "error": err.Error()})
+		// removed from tzdata): the schedule is left alone, and
+		// never fires until it is replaced.
+		if s.firstBadRule(sch) {
+			s.log.Error(fmt.Errorf("schedule %s never fires: its rule does not compile: %w", sch.ID, err), logger.Fields{
+				"event": "rule_uncompilable", "schedule": sch.ID, "type": sch.Rule.Type,
+				"rule": sch.Rule.Expression, "timezone": sch.Rule.Timezone,
+			})
+		}
 		return nil, false
 	}
 	return c, true
+}
+
+// maxBadRules bounds the revisions remembered by firstBadRule;
+// past it they are forgotten and logged again.
+const maxBadRules = 10_000
+
+// firstBadRule reports whether the rule of this revision of sch
+// failed to compile for the first time.
+func (s *Scheduler) firstBadRule(sch *domain.JobSchedule) bool {
+	s.badRulesMu.Lock()
+	defer s.badRulesMu.Unlock()
+	if at, ok := s.badRules[sch.ID]; ok && at.Equal(sch.UpdatedAt) {
+		return false
+	}
+
+	if s.badRules == nil || len(s.badRules) >= maxBadRules {
+		s.badRules = make(map[string]time.Time)
+	}
+
+	s.badRules[sch.ID] = sch.UpdatedAt
+	return true
 }
 
 // entryFor builds the entry of a loaded schedule, reusing the
@@ -81,6 +111,7 @@ func (s *Scheduler) entryFor(sch *domain.JobSchedule, old *HeapEntry) *HeapEntry
 	if sch.ShouldFinish() {
 		return nil
 	}
+
 	var c domain.CompiledSchedule
 	if old != nil && old.compiled != nil && old.UpdatedAt.Equal(sch.UpdatedAt) {
 		c = old.compiled
@@ -91,7 +122,19 @@ func (s *Scheduler) entryFor(sch *domain.JobSchedule, old *HeapEntry) *HeapEntry
 		}
 	}
 
-	return HeapEntryFromSchedule(sch, c)
+	e := HeapEntryFromSchedule(sch, c)
+	if e != nil && sch.NextRunAt != nil {
+		if occ, moved := rule.Rezone(sch.Rule, c, *sch.NextRunAt, sch.LastRunAt); moved {
+			e.NextRunNanos, e.rezoned = occ.UnixNano(), true
+			s.stats.rezoned.Add(1)
+			s.log.Info("schedule moved: its zone's rules changed", logger.Fields{
+				"event": "schedule_rezoned", "schedule": sch.ID, "timezone": sch.Rule.Timezone,
+				"stored": sch.NextRunAt.UTC().Format(time.RFC3339), "next": occ.UTC().Format(time.RFC3339),
+			})
+		}
+	}
+
+	return e
 }
 
 func (s *Scheduler) shardFilter() []int {

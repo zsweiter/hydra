@@ -87,11 +87,51 @@ Any other header (the application's own) is kept and republished too.
 | `recurrencejitter`                 | Duration  | no                               | Spreads occurrences over `[0, jitter)` with a fixed shift per schedule, to flatten peaks                                                                                                                              |
 | `recurrencestart`, `recurrenceend` | Timestamp | no                               | RFC 3339 bounds of the nominal occurrences. Without a start, `interval` and RRULE are anchored to when the broker received the event                                                                                  |
 | `recurrencecount`                  | Integer   | no                               | Maximum occurrences; absent or 0 = unlimited                                                                                                                                                                          |
-| `recurrencetimezone`               | String    | no                               | IANA zone (`America/Santiago`); default `UTC`                                                                                                                                                                         |
+| `recurrencetimezone`               | String    | no                               | IANA zone (`America/Santiago`); default `UTC`, or the zone the rule names (see **Zones**)                                                                                                                             |
 | `recurrencemisfire`                | String    | no                               | What to do with occurrences missed while no scheduler ran: `skip`, `run_once` (default), `catch_up`                                                                                                                   |
 | `recurrencepriority`               | Integer   | no                               | Lower first, when several are due or catching up (default 0)                                                                                                                                                          |
 | `recurrencetarget`                 | String    | no                               | Subject to publish occurrences on; default the definition's subject without the prefix. Not under the prefix, and publishable: no wildcards (`*`, `>`), no whitespace or control characters, no empty tokens (`a..b`) |
 | `recurrencerevision`               | Integer   | no, only `rollback`              | The revision whose data a `rollback` restores; default the one before the current                                                                                                                                     |
+
+**Zones** can be named in two places: `recurrencetimezone`, and the rule
+itself, as an RRULE `DTSTART;TZID=Europe/Madrid:20260105T090000` (or a
+`DTSTART` in UTC, `…Z`) or a cron `CRON_TZ=Europe/Madrid` prefix. Nothing is
+ignored silently:
+
+| The rule names           | `recurrencetimezone` | Result                                                        |
+| ------------------------ | -------------------- | ------------------------------------------------------------- |
+| no zone                  | absent / `X`         | `UTC` / `X`                                                   |
+| a `DTSTART` without zone | absent / `X`         | `UTC` / read in `X` (RFC 5545 local time)                     |
+| zone `Y` (TZID, CRON_TZ) | absent or `Y`        | `Y`                                                           |
+| zone `Y` (TZID, CRON_TZ) | `X`, not `Y`         | **discarded**: the zones conflict                             |
+| UTC (`DTSTART …Z`)       | absent or `UTC`      | `UTC`                                                         |
+| UTC (`DTSTART …Z`)       | `X`, not UTC         | **discarded**: the zones conflict                             |
+
+An RRULE `UNTIL` without zone is read in the same zone. The rule is stored
+with its zone spelled out (`DTSTART;TZID=…`, `UNTIL=…Z`), which is what the
+admin API shows. Headers carry one line, so `DTSTART` comes inline there
+(`DTSTART=20260105T090000;FREQ=DAILY`); the `DTSTART;TZID=` line form is for
+the Go API.
+
+**Daylight saving.** Cron and RRULE times are local times of the zone, and
+keep it all year: `0 8 * * *` in `America/Santiago` is 08:00 in summer (11:00
+UTC) and in winter (12:00 UTC). On the days the clocks change, as RFC 5545
+reads local times:
+
+| The local time...                                    | Fires                                                         |
+| ---------------------------------------------------- | ------------------------------------------------------------- |
+| does not exist (clocks forward: 00:30 in Santiago)   | once, at the instant it would have had (01:30 summer time)    |
+| exists twice (clocks back: 23:30 in Santiago)        | once, the first                                               |
+
+An `interval` is a duration, not a local time: `PT24H` drifts an hour against
+the clock when it changes. For "every day at 8", use cron or RRULE.
+
+**Zone rules change** (a country drops daylight saving, moves its dates). The
+binary embeds the zone database of its Go release; `ZONEINFO` (a directory,
+like `/usr/share/zoneinfo`, or an uncompressed zip) takes a newer one
+without a new build. A stored next occurrence computed with the old rules,
+that is no longer one of the rule's, fires at the one replacing it, and is
+counted in `hydra_schedules_rezoned_total`.
 
 **Durations** are ISO 8601 with an optional sign: `PT30S`, `PT1H30M`, `P1DT12H`,
 `P2W`, `-PT5M`, `PT0.5S`. Years and months are rejected: their length varies.

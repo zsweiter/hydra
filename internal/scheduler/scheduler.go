@@ -93,6 +93,12 @@ type Scheduler struct {
 	signal  SignalFunc
 	direct  func(domain.QueueName) DirectFunc
 
+	// badRules holds, by schedule ID, the UpdatedAt of the
+	// revisions whose stored rule did not compile, so each is
+	// logged once rather than on every load.
+	badRulesMu sync.Mutex
+	badRules   map[string]time.Time
+
 	// mu guards the heaps, entries and shards.
 	mu      sync.Mutex
 	heap    *ScheduleHeap
@@ -329,6 +335,7 @@ func (s *Scheduler) nextBatch(now time.Time) []*HeapEntry {
 		} else {
 			break
 		}
+
 		delete(s.entries, entry.ScheduleID)
 		s.firing[entry.ScheduleID] = struct{}{}
 

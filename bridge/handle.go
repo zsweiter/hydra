@@ -225,13 +225,16 @@ func (b *Bridge) read(i int, msg Message) (it item, res Result, ok bool) {
 	def, err := contract.ParseDefinition(attrs)
 	if err == nil && b.prefix != "" && strings.HasPrefix(def.Target, b.prefix) {
 		// Occurrences there would come back as definitions.
-		err = fmt.Errorf("%w: %s %s is under the definitions prefix %q", contract.ErrInvalid, contract.AttrTarget, def.Target, b.prefix)
+		err = contract.NewAttrError(contract.AttrTarget,
+			fmt.Errorf("%w: %s %s is under the definitions prefix %q", contract.ErrInvalid, contract.AttrTarget, def.Target, b.prefix))
 	}
 	if err == nil && def.Target != "" {
 		// A target the broker would reject turns the schedule
 		// into poison: it fires, the publish fails, and it
 		// retries forever without advancing.
-		err = checkTarget(def.Target)
+		if err = checkTarget(def.Target); err != nil {
+			err = contract.NewAttrError(contract.AttrTarget, err)
+		}
 	}
 	if err == nil && def.Action == contract.ActionPatch {
 		// patch is the only action that reads data: RFC 7386,
@@ -257,10 +260,66 @@ func (t *txn) applySafely(it item) (res Result) {
 	return t.apply(it)
 }
 
+// discard drops a message that can never apply. A definition
+// breaking the contract (contract.ErrInvalid: a rule that does
+// not parse, a bad or conflicting zone, ...) is logged as an
+// error, as the schedule its producer expects does not exist. A
+// valid change that cannot apply (to a schedule that ended, to
+// a revision purged) is a warning.
 func (b *Bridge) discard(msg Message, err error) Result {
 	b.metrics.DefinitionsInvalid.Add(1)
-	b.log.Warn("discarding invalid definition", logger.Fields{"subject": msg.Subject, "id": msg.ID, "error": err.Error()})
+	fields := b.discardFields(msg, err)
+	if errors.Is(err, contract.ErrInvalid) {
+		fields["event"] = "definition_invalid"
+		b.log.Error(err, fields)
+	} else {
+		fields["event"] = "definition_rejected"
+		fields["error"] = err.Error()
+		b.log.Warn("discarding definition", fields)
+	}
 	return Result{Outcome: Discard, Err: err}
+}
+
+// maxLoggedRule caps a rule, or any attribute, logged with a
+// definition, in bytes.
+const maxLoggedRule = 256
+
+// loggedRule is v cut to maxLoggedRule bytes.
+func loggedRule(v string) string {
+	if len(v) <= maxLoggedRule {
+		return v
+	}
+	return strings.ToValidUTF8(v[:maxLoggedRule], "") + "…"
+}
+
+// discardedAttrs are the attributes logged with a discarded
+// definition, by log field. Never its data.
+var discardedAttrs = [...]struct{ attr, field string }{
+	{contract.AttrRecID, "recurrence_id"},
+	{contract.AttrAction, "action"},
+	{contract.AttrRecType, "type"},
+	{contract.AttrRule, "rule"},
+	{contract.AttrTimezone, "timezone"},
+	{contract.AttrTarget, "target"},
+}
+
+// discardFields describes a discarded message for the log: where
+// it came from, what it asked and, when the error names one,
+// the attribute at fault.
+func (b *Bridge) discardFields(msg Message, err error) logger.Fields {
+	attrs := b.Attributes(msg.Header)
+	fields := logger.Fields{"subject": msg.Subject, "id": msg.ID, "trace_id": traceID(attrs)}
+	for _, a := range discardedAttrs {
+		v := attrs[a.attr]
+		if v == "" {
+			continue
+		}
+		fields[a.field] = loggedRule(v)
+	}
+	if ae, ok := errors.AsType[*contract.AttrError](err); ok {
+		fields["attribute"] = ae.Attr
+	}
+	return fields
 }
 
 // checkTarget reports whether target is publishable as a
@@ -305,6 +364,9 @@ type effect struct {
 	name     string
 	revision int
 	trace    string
+	// timezone is the zone a registered schedule runs in, the
+	// one received or the one its rule names.
+	timezone string
 }
 
 func (b *Bridge) count(e effect, it item) {
@@ -316,6 +378,10 @@ func (b *Bridge) count(e effect, it item) {
 			b.metrics.DefinitionsReplaced.Add(1)
 		}
 		fields["revision"] = e.revision
+		fields["type"], fields["rule"] = it.def.Type, loggedRule(it.def.Rule)
+		if e.timezone != "" {
+			fields["timezone"] = e.timezone
+		}
 	case "duplicate":
 		b.metrics.DefinitionsDuplicate.Add(1)
 	case contract.ActionPause:
@@ -330,7 +396,14 @@ func (b *Bridge) count(e effect, it item) {
 		b.metrics.DataChanges.Add(1)
 		fields["revision"] = e.revision
 	}
-	b.log.Debug("definition "+e.name, fields)
+	if e.name == "duplicate" {
+		b.log.Debug("definition "+e.name, fields)
+		return
+	}
+	// Every change of a schedule, at info: what each producer did
+	// is visible without debug logs.
+	fields["subject"], fields["action"] = it.subject, it.def.Action
+	b.log.Info("definition "+e.name, fields)
 }
 
 type item struct {
@@ -392,6 +465,7 @@ func (t *txn) writes() ([]*domain.JobSchedule, [][]int) {
 		writes = append(writes, live)
 		owners = append(owners, st.owners)
 	}
+
 	return writes, owners
 }
 
@@ -472,5 +546,5 @@ func (t *txn) apply(it item) Result {
 	sch.Metadata[metaRevision] = strconv.Itoa(revision)
 	st.cur = sch
 	st.firstFrom = firstFrom(it, sch)
-	return t.done(it, st, effect{name: "registered", revision: revision, trace: trace})
+	return t.done(it, st, effect{name: "registered", revision: revision, trace: trace, timezone: sch.Rule.Timezone})
 }

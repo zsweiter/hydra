@@ -49,6 +49,17 @@ const (
 // one; the upsert had no effect.
 var ErrStaleVersion = storage.ErrStaleVersion
 
+// ErrZoneConflict is returned by UpsertSchedule for a rule whose
+// expression names a zone other than its Timezone: an RRULE
+// DTSTART;TZID or a cron CRON_TZ. A zone given only in the
+// expression becomes the rule's Timezone.
+var ErrZoneConflict = rule.ErrZoneConflict
+
+// ErrStartConflict is returned by UpsertSchedule for an RRULE
+// whose DTSTART differs from the rule's StartAt: give one, or
+// the same time in both.
+var ErrStartConflict = rule.ErrStartConflict
+
 type (
 	// ScheduleQuery selects schedules for ListSchedules.
 	ScheduleQuery = storage.ScheduleQuery

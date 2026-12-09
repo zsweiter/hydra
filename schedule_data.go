@@ -11,6 +11,7 @@ import (
 
 	"github.com/zsweiter/hydra/internal/mergepatch"
 	"github.com/zsweiter/hydra/internal/scheduler"
+	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
 )
 
@@ -28,6 +29,20 @@ const (
 	// DataChange.Revision.
 	DataRollback
 )
+
+// String returns put, patch or rollback, as the bridge's
+// actions are named.
+func (o DataOp) String() string {
+	switch o {
+	case DataPut:
+		return "put"
+	case DataPatch:
+		return "patch"
+	case DataRollback:
+		return "rollback"
+	}
+	return "DataOp(" + strconv.Itoa(int(o)) + ")"
+}
 
 // DataApply is when a data change reaches the schedule's jobs.
 type DataApply int
@@ -56,6 +71,17 @@ const (
 	// both); ChangeScheduleData fails otherwise.
 	ApplyInstant
 )
+
+// String returns next or instant.
+func (a DataApply) String() string {
+	switch a {
+	case ApplyNext:
+		return "next"
+	case ApplyInstant:
+		return "instant"
+	}
+	return "DataApply(" + strconv.Itoa(int(a)) + ")"
+}
 
 // DataChange changes the data of a schedule, and nothing else:
 // its rule, progress and state stay as they are. Each change
@@ -253,6 +279,11 @@ func (q *queue) ChangeScheduleData(ctx context.Context, queueName QueueName, sch
 		res.Interrupted = len(ids)
 	}
 
+	q.cfg.Logger.Info("schedule data changed", logger.Fields{
+		"component": "schedules", "queue": string(queueName), "schedule": scheduleID,
+		"op": change.Op.String(), "apply": change.Apply.String(), "revision": res.Revision,
+		"rewritten": res.Rewritten, "interrupted": res.Interrupted,
+	})
 	return res, nil
 }
 

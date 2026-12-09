@@ -30,7 +30,9 @@ ARG VERSION=dev
 ARG EXTRA_TAGS=""
 
 # timetzdata embeds the zone database (scratch has none and
-# recurrence_timezone needs it); netgo and osusergo keep DNS and
+# recurrence_timezone needs it). ZONEINFO=/dir (or a zip) at run
+# time takes a newer one without a new image; the start log
+# says which is used. netgo and osusergo keep DNS and
 # user lookups in Go instead of libc. The STORE tag compiles in
 # that store only.
 RUN --mount=type=cache,target=/go/pkg/mod \

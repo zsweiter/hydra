@@ -53,6 +53,12 @@ func (q *queue) UpsertSchedule(ctx context.Context, queueName QueueName, schedul
 // prepareSchedule validates the rule and sets the schedule's
 // progress before it is saved (see scheduler.Prepare).
 func (q *queue) prepareSchedule(ctx context.Context, schedule *JobSchedule) error {
+	normalized, err := rule.NormalizeZone(schedule.Rule)
+	if err != nil {
+		return err
+	}
+	schedule.Rule = normalized
+
 	prev, err := q.storage.LoadSchedule(ctx, schedule.ID)
 	if err != nil {
 		prev = nil

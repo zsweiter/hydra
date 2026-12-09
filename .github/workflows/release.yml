@@ -1,4 +1,4 @@
-# Release workflow triggered by version tags (e.g., git tag v0.2.8 && git push --tags).
+# Release workflow triggered by version tags (e.g., git tag v0.2.7 && git push --tags).
 # Runs CI first, then publishes:
 # - Multi-arch Docker images to ghcr.io/<owner>/hydra-scheduler (sqlite, redis, postgres)
 # - Static Linux binaries (.tar.gz) + SHA256SUMS to GitHub Releases

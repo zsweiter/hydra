@@ -152,6 +152,21 @@ evaluates cron and RRULE expressions in an IANA zone:
 hydra.CronRule("0 9 * * *").WithTimezone("America/Santiago").WithOffset(-5 * time.Minute)
 ```
 
+The rule can name its zone too: an RRULE `DTSTART;TZID=…`, a cron
+`CRON_TZ=…`. A zone given only there becomes the schedule's `Timezone`, and two
+different zones fail with `hydra.ErrZoneConflict`. An RRULE `DTSTART` or
+`UNTIL` without zone is read in `Timezone` (UTC by default), not in UTC
+regardless; see the table in [docs/CONTRACT.md](docs/CONTRACT.md#recurrence-attributes).
+
+Cron and RRULE times are local times all year (08:00 in summer and in
+winter). When the clocks change, a local time that does not exist fires once,
+at the instant it would have had, and one that repeats fires once. An interval
+is a duration and drifts an hour against the clock on those days: use cron or
+RRULE for clock times. Zone rules come from the host's database
+(`/usr/share/zoneinfo`), `ZONEINFO`, or the copy embedded with
+`-tags timetzdata`; a stored next occurrence computed with older rules fires at
+the corrected time.
+
 Upserting a schedule again with an unchanged rule keeps its progress
 (`GeneratedJobs`, `NextRunAt`), so replaying a definition does not restart
 it. Occurrences missed while the process was down are handled by the
@@ -826,6 +841,14 @@ NATS JetStream:
 | `NATS_USER`/`NATS_PASSWORD`, `NATS_TOKEN`      | User and password, or token                                                                                            |
 | `NATS_TLS_CA`, `NATS_TLS_CERT`, `NATS_TLS_KEY` | TLS and mutual TLS                                                                                                     |
 
+Logs: every change of a schedule (created, replaced, paused, data changed...)
+is logged at `info`. A definition that breaks the contract, a rule that does
+not parse or a zone conflict among them, is discarded and logged at `error`,
+with `event: definition_invalid` and the `attribute` at fault. So is a stored
+rule that no longer compiles (`event: rule_uncompilable`), once per revision.
+The queue logs dead letters at `warn` and handler panics at `error`, with
+their stack.
+
 Renamed settings still work and log a warning; the new name wins when both
 are set (a warning says the old one is ignored):
 
@@ -886,9 +909,9 @@ code:
 
 | Store                    | Image                                             | Binary (amd64)                              |
 | ------------------------ | ------------------------------------------------- | ------------------------------------------- |
-| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-sqlite`   | 11.6 MB, CGO linked statically against musl |
-| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-redis`    | 10.7 MB, pure Go                            |
-| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.8-postgres` | 13.5 MB, pure Go                            |
+| SQLite, single instance  | `ghcr.io/zsweiter/hydra-scheduler:0.2.7-sqlite`   | 11.6 MB, CGO linked statically against musl |
+| Redis, Valkey, Dragonfly | `ghcr.io/zsweiter/hydra-scheduler:0.2.7-redis`    | 10.7 MB, pure Go                            |
+| PostgreSQL               | `ghcr.io/zsweiter/hydra-scheduler:0.2.7-postgres` | 13.5 MB, pure Go                            |
 
 Images are multi-arch (`linux/amd64`, `linux/arm64`) and built `FROM scratch`:
 the static binary, CA certificates and nothing else. Their health check is the
@@ -953,7 +976,7 @@ at native speed on amd64 and no local cross toolchain is needed:
 make scheduler                 # bin/hydra-scheduler-{sqlite,redis,postgres} for this machine
 make scheduler-redis           # just one (sqlite needs a C compiler)
 make scheduler-binaries        # bin/linux_{amd64,arm64}/hydra-scheduler-<store>
-make scheduler-images          # hydra-scheduler:0.2.8-<store> and :<store>, multi-arch
+make scheduler-images          # hydra-scheduler:0.2.7-<store> and :<store>, multi-arch
 make scheduler-images PUSH=1 IMAGE=registry.example.com/hydra-scheduler
 make scheduler-images STORES=redis PLATFORMS=linux/arm64
 ```

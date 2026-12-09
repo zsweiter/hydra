@@ -111,6 +111,17 @@ func (s offsetSchedule) Next(after time.Time) (time.Time, bool) {
 	return next.Add(s.offset), true
 }
 
+// zoned evaluates sched on local times, settled to instants
+// around daylight saving changes as RFC 5545 does (see
+// wallSchedule), when its zone has any.
+func zoned(sched parsers.Schedule) parsers.Schedule {
+	if z, ok := sched.(parsers.Zoned); ok && hasTransitions(z.Zone()) {
+		return newWallSchedule(z)
+	}
+
+	return sched
+}
+
 // shared parser instance for compiling schedules.
 var parser parsers.ParseSchedule
 
@@ -171,7 +182,7 @@ func compile(rule domain.ScheduleRule) (c domain.CompiledSchedule, err error) {
 			return nil, fmt.Errorf("compile cron: %w", err)
 		}
 
-		c = compiledAdapter{inner: sched}
+		c = compiledAdapter{inner: zoned(sched)}
 
 	case domain.ScheduleRRule:
 		sched, err := parser.Parse(parsers.RecurrenceRrule, rule.Expression)
@@ -193,7 +204,7 @@ func compile(rule domain.ScheduleRule) (c domain.CompiledSchedule, err error) {
 			}
 		}
 
-		c = compiledAdapter{inner: sched}
+		c = compiledAdapter{inner: zoned(sched)}
 
 	case domain.ScheduleInterval:
 		interval := time.Duration(rule.IntervalMs) * time.Millisecond

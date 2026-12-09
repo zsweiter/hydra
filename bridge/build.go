@@ -3,6 +3,7 @@ package bridge
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 
 	"fmt"
 	"hash/fnv"
@@ -47,7 +48,8 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 	case contract.TypeInterval:
 		every, err := contract.ParseDuration(d.Rule)
 		if err != nil || every <= 0 {
-			return nil, fmt.Errorf("%w: interval %q must be a positive ISO 8601 duration", contract.ErrInvalid, d.Rule)
+			return nil, contract.NewAttrError(contract.AttrRule,
+				fmt.Errorf("%w: interval %q must be a positive ISO 8601 duration", contract.ErrInvalid, d.Rule))
 		}
 		rule = domain.NewIntervalScheduleRule(every)
 	case contract.TypeCron:
@@ -67,26 +69,50 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 			start = start.Truncate(time.Second)
 		}
 		if d.Start != nil {
-			start = *d.Start
+			// Given: checked against the rule's DTSTART below.
+			rule = rule.WithStartAt(*d.Start)
 		}
-		rule = rule.WithStartAt(start)
 		if d.End != nil {
 			rule = rule.WithEndAt(*d.End)
 		}
+
+		if d.Timezone != "" {
+			if err := checkZone(d.Timezone); err != nil {
+				return nil, contract.NewAttrError(contract.AttrTimezone,
+					fmt.Errorf("%w: %s: %v", contract.ErrInvalid, contract.AttrTimezone, err))
+			}
+		}
+
+		// The zone can also come in the rule (an RRULE DTSTART,
+		// a cron CRON_TZ): taken when it is the only one,
+		// rejected when it differs.
+		var err error
+		if rule, err = scheduling.NormalizeZone(rule.WithTimezone(d.Timezone)); err != nil {
+			attr := contract.AttrRule
+			switch {
+			case errors.Is(err, scheduling.ErrZoneConflict):
+				attr = contract.AttrTimezone
+			case errors.Is(err, scheduling.ErrStartConflict):
+				attr = contract.AttrStart
+			}
+			return nil, contract.NewAttrError(attr, fmt.Errorf("%w: %v", contract.ErrInvalid, err))
+		}
+
+		if d.Start == nil {
+			// The anchor is a bound, not a phase: an RRULE
+			// DTSTART keeps the phase, and nothing before the
+			// message fires.
+			rule = rule.WithStartAt(start)
+		}
 		// Default to UTC rather than the host's zone, so every
 		// instance computes the same occurrences.
-		tz := d.Timezone
-		if tz == "" {
-			tz = "UTC"
+		if rule.Timezone == "" {
+			rule = rule.WithTimezone("UTC")
 		}
-		if _, err := parsers.LoadLocation(tz); err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", contract.ErrInvalid, contract.AttrTimezone, err)
-		}
-		rule = rule.WithTimezone(tz)
 	}
 	rule = rule.WithOffset(d.Offset + jitter)
 	if err := scheduling.Validate(rule); err != nil {
-		return nil, fmt.Errorf("%w: %v", contract.ErrInvalid, err)
+		return nil, contract.NewAttrError(contract.AttrRule, fmt.Errorf("%w: %v", contract.ErrInvalid, err))
 	}
 
 	target := it.target()
@@ -125,6 +151,17 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 	return &sch, nil
 }
 
+// checkZone checks a zone name received: an IANA zone, not
+// "Local", the host's zone, which would differ between
+// instances.
+func checkZone(name string) error {
+	if name == "Local" {
+		return errors.New(`"Local" is the host's zone: name an IANA zone or UTC`)
+	}
+	_, err := parsers.LoadLocation(name)
+	return err
+}
+
 // onceAt resolves the time of a once rule: an RFC 3339 time, an
 // firstFrom is the time sch, built from it, looks for its
 // first occurrence from. An RRULE anchored to its message (no
@@ -153,7 +190,8 @@ func onceAt(rule string, anchor time.Time) (time.Time, error) {
 		return anchor.Add(delay), nil
 	}
 
-	return time.Time{}, fmt.Errorf("%w: once rule %q is neither an RFC 3339 time nor an ISO 8601 duration", contract.ErrInvalid, rule)
+	return time.Time{}, contract.NewAttrError(contract.AttrRule,
+		fmt.Errorf("%w: once rule %q is neither an RFC 3339 time nor an ISO 8601 duration", contract.ErrInvalid, rule))
 }
 
 func misfire(policy string) domain.MisfirePolicy {
