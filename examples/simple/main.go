@@ -32,7 +32,11 @@ func main() {
 	if err := q.Start(ctx); err != nil {
 		log.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer func() {
+		if err := q.Stop(ctx); err != nil {
+			log.Print(err)
+		}
+	}()
 
 	for i := 1; i <= 5; i++ {
 		job := hydra.NewJob("", fmt.Sprintf("email-%d", i), []byte("hello"), nil)

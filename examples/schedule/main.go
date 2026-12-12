@@ -39,7 +39,11 @@ func main() {
 	if err := q.Start(ctx); err != nil {
 		log.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer func() {
+		if err := q.Stop(ctx); err != nil {
+			log.Print(err)
+		}
+	}()
 
 	// Interval schedule
 	intervalSched := hydra.NewJobSchedule("", "heartbeat", []byte("ping"),
@@ -65,7 +69,9 @@ func main() {
 
 	// Pause
 	fmt.Println("\n--- Pausing interval schedule ---")
-	q.PauseSchedule(ctx, "ticker", intervalSched.ID)
+	if err := q.PauseSchedule(ctx, "ticker", intervalSched.ID); err != nil {
+		log.Fatal(err)
+	}
 	time.Sleep(1 * time.Second)
 
 	ivBefore := intervalCount.Load()
@@ -80,12 +86,18 @@ func main() {
 
 	// Resume
 	fmt.Println("\n--- Resuming interval schedule ---")
-	q.ResumeSchedule(ctx, "ticker", intervalSched.ID)
+	if err := q.ResumeSchedule(ctx, "ticker", intervalSched.ID); err != nil {
+		log.Fatal(err)
+	}
 	time.Sleep(1 * time.Second)
 
 	fmt.Println("\n--- Cleaning up ---")
-	q.RemoveSchedule(ctx, "ticker", intervalSched.ID)
-	q.RemoveSchedule(ctx, "weekly", rruleSched.ID)
+	if err := q.CancelSchedule(ctx, "ticker", intervalSched.ID); err != nil {
+		log.Fatal(err)
+	}
+	if err := q.CancelSchedule(ctx, "weekly", rruleSched.ID); err != nil {
+		log.Fatal(err)
+	}
 
 	fmt.Printf("\nResults:\n")
 	fmt.Printf("  Interval jobs: %d\n", intervalCount.Load())

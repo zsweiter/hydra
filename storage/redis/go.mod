@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/redis/go-redis/v9 v9.7.1
-	github.com/zsweiter/hydra v0.2.7
+	github.com/zsweiter/hydra v0.3.0
 )
 
 require (

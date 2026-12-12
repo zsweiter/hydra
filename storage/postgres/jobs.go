@@ -17,7 +17,7 @@ import (
 
 const jobColumns = `id, name, queue, data, metadata, run_at, priority, status,
 	attempts, max_attempts, backoff_type, backoff_base_ms, backoff_max_ms,
-	schedule_id, idempotency_key, created_at, updated_at`
+	schedule_id, idempotency_key, group_name, created_at, updated_at`
 
 // qualified prefixes every column of a column list.
 func qualified(alias, columns string) string {
@@ -31,7 +31,7 @@ func qualified(alias, columns string) string {
 
 const upsertJob = `
 	INSERT INTO ha_jobs (` + jobColumns + `)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 	ON CONFLICT (id) DO UPDATE SET
 		name = EXCLUDED.name,
 		queue = EXCLUDED.queue,
@@ -47,6 +47,7 @@ const upsertJob = `
 		backoff_max_ms = EXCLUDED.backoff_max_ms,
 		schedule_id = EXCLUDED.schedule_id,
 		idempotency_key = EXCLUDED.idempotency_key,
+		group_name = EXCLUDED.group_name,
 		updated_at = EXCLUDED.updated_at`
 
 // jobRow stamps job for saving and returns its column values,
@@ -79,6 +80,7 @@ func jobRow(job *domain.Job, now time.Time) []any {
 		job.Backoff.MaxMs,
 		job.ScheduleID,
 		job.IdempotencyKey,
+		job.Group,
 		job.CreatedAt.UnixMilli(),
 		job.UpdatedAt.UnixMilli(),
 	}
@@ -86,11 +88,11 @@ func jobRow(job *domain.Job, now time.Time) []any {
 
 // jobArrays holds jobs column by column, typed, for unnest.
 type jobArrays struct {
-	id, name, queue, metadata, status, idempotency []string
-	data                                           [][]byte
-	runAt, baseMs, maxMs, createdAt, updatedAt     []int64
-	priority, attempts, maxAttempts, backoffType   []int32
-	scheduleID                                     []*string
+	id, name, queue, metadata, status, idempotency, group []string
+	data                                                  [][]byte
+	runAt, baseMs, maxMs, createdAt, updatedAt            []int64
+	priority, attempts, maxAttempts, backoffType          []int32
+	scheduleID                                            []*string
 
 	// claim is the schedule of the claim each job comes with.
 	claim []string
@@ -114,8 +116,9 @@ func (a *jobArrays) add(row []any, schedule string) {
 	a.maxMs = append(a.maxMs, row[12].(int64))
 	a.scheduleID = append(a.scheduleID, row[13].(*string))
 	a.idempotency = append(a.idempotency, row[14].(string))
-	a.createdAt = append(a.createdAt, row[15].(int64))
-	a.updatedAt = append(a.updatedAt, row[16].(int64))
+	a.group = append(a.group, row[15].(string))
+	a.createdAt = append(a.createdAt, row[16].(int64))
+	a.updatedAt = append(a.updatedAt, row[17].(int64))
 }
 
 // args returns the arrays in jobColumns order, then the claims.
@@ -126,7 +129,7 @@ func (a *jobArrays) args() []any {
 		nonNil(a.id), nonNil(a.name), nonNil(a.queue), nonNil(a.data), nonNil(a.metadata),
 		nonNil(a.runAt), nonNil(a.priority), nonNil(a.status), nonNil(a.attempts), nonNil(a.maxAttempts),
 		nonNil(a.backoffType), nonNil(a.baseMs), nonNil(a.maxMs), nonNil(a.scheduleID), nonNil(a.idempotency),
-		nonNil(a.createdAt), nonNil(a.updatedAt), nonNil(a.claim),
+		nonNil(a.group), nonNil(a.createdAt), nonNil(a.updatedAt), nonNil(a.claim),
 	}
 }
 
@@ -142,17 +145,27 @@ func (s *Storage) SaveJob(ctx context.Context, job *domain.Job) error {
 	return err
 }
 
-func (s *Storage) RemoveJob(ctx context.Context, jobID string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM ha_jobs WHERE id = $1 AND status NOT IN ('processing', 'completed')`, jobID)
+func (s *Storage) RemoveJob(ctx context.Context, queue domain.QueueName, jobID string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM ha_jobs WHERE id = $1 AND queue = $2 AND status NOT IN ('processing', 'completed')`, jobID, string(queue))
 	if err != nil {
 		return err
 	}
 
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("job not found or already processing: %s", jobID)
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
 
-	return nil
+	var one int
+	err = s.pool.QueryRow(ctx, `SELECT 1 FROM ha_jobs WHERE id = $1 AND queue = $2`, jobID, string(queue)).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: %s", storage.ErrJobNotFound, jobID)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return fmt.Errorf("%w: %s", storage.ErrJobNotRemovable, jobID)
 }
 
 func scanJob(row pgx.Row) (*domain.Job, error) {
@@ -164,7 +177,7 @@ func scanJob(row pgx.Row) (*domain.Job, error) {
 	if err := row.Scan(
 		&job.ID, &job.Name, &queue, &job.Data, &meta, &runAt, &job.Priority, &statusStr,
 		&job.Attempts, &job.MaxAttempts, &backoffType, &job.Backoff.BaseMs, &job.Backoff.MaxMs,
-		&job.ScheduleID, &job.IdempotencyKey, &createdAt, &updatedAt,
+		&job.ScheduleID, &job.IdempotencyKey, &job.Group, &createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -192,23 +205,73 @@ func collectJobs(out *[]*domain.Job) func(pgx.Rows) error {
 	}
 }
 
+// jobStatuses maps statuses to their stored text; pending
+// also matches 'scheduled' (pending, not yet due).
+func jobStatuses(statuses []domain.JobStatus) []string {
+	var out []string
+	for _, st := range statuses {
+		out = append(out, st.String())
+		if st == domain.StatusPending {
+			out = append(out, "scheduled")
+		}
+	}
+
+	return out
+}
+
+// ListJobs selects by schedule, group or both; each condition
+// is added only when set, so its index applies.
 func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.Job, error) {
+	if q.ScheduleID == "" && q.Group == "" {
+		return nil, nil
+	}
+
 	before := q.Before
 	if before.IsZero() {
 		before = time.Now().Add(time.Millisecond)
 	}
 
-	var statuses []string
-	for _, st := range q.Statuses {
-		statuses = append(statuses, st.String())
+	args := []any{before.UnixMilli(), jobStatuses(q.Statuses), limitOrAll(q.Limit)}
+	var where string
+	if q.ScheduleID != "" {
+		args = append(args, q.ScheduleID)
+		where += fmt.Sprintf(` AND schedule_id = $%d`, len(args))
+	}
+	if q.Group != "" {
+		args = append(args, q.Group)
+		where += fmt.Sprintf(` AND group_name = $%d AND group_name <> ''`, len(args))
 	}
 
 	var jobs []*domain.Job
 	err := s.query(ctx, false, collectJobs(&jobs), `SELECT `+jobColumns+` FROM ha_jobs
-		WHERE schedule_id = $1 AND updated_at < $2 AND ($3::text[] IS NULL OR status = ANY($3))
-		ORDER BY updated_at DESC LIMIT $4`,
-		q.ScheduleID, before.UnixMilli(), statuses, limitOrAll(q.Limit))
+		WHERE updated_at < $1 AND ($2::text[] IS NULL OR status = ANY($2))`+where+`
+		ORDER BY updated_at DESC LIMIT $3`,
+		args...)
 	return jobs, err
+}
+
+// GroupJobCounts counts a group's jobs by status, folding the
+// stored texts into domain statuses ('scheduled' is pending).
+func (s *Storage) GroupJobCounts(ctx context.Context, group string) (map[domain.JobStatus]int64, error) {
+	counts := map[domain.JobStatus]int64{}
+	if group == "" {
+		return counts, nil
+	}
+
+	err := s.query(ctx, false, func(rows pgx.Rows) error {
+		for rows.Next() {
+			var status string
+			var n int64
+			if err := rows.Scan(&status, &n); err != nil {
+				return err
+			}
+			counts[domain.ParseJobStatus(status)] += n
+		}
+		return nil
+	}, `SELECT status, COUNT(*) FROM ha_jobs
+		WHERE group_name = $1 AND group_name <> ''
+		GROUP BY status`, group)
+	return counts, err
 }
 
 // claimJobs leases jobs in one statement: pick them (skipping

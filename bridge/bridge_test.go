@@ -71,7 +71,11 @@ func newHarness(t *testing.T) *harness {
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() {
+		if err := svc.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
 	return h
 }
 
@@ -253,8 +257,14 @@ func TestOccurrenceSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.Register(svc)
-	svc.Start(context.Background())
-	defer svc.Stop(context.Background())
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := svc.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	m := msg("s", 1, map[string]string{"id": "c", "type": "once", "rule": "PT0.1S"}, "x")
 	m.Subject = "s"
 	if r := b.Handle(context.Background(), []Message{m})[0]; r.Outcome != Ack {
@@ -313,5 +323,25 @@ func TestKey(t *testing.T) {
 	}
 	if k := h.b.Key(Message{Subject: "s", Header: Header{}}); k != "" {
 		t.Fatalf("Key of a plain message = %q", k)
+	}
+}
+
+func TestBarrier(t *testing.T) {
+	h := newHarness(t)
+	for _, c := range []struct {
+		name string
+		rec  map[string]string
+		want bool
+	}{
+		{"group change", map[string]string{"action": "pause", "group": "g"}, true},
+		{"group remove", map[string]string{"action": "delete", "group": "g"}, true},
+		{"member", map[string]string{"id": "a", "type": "once", "group": "g"}, false},
+		{"member change", map[string]string{"id": "a", "action": "pause", "group": "g"}, false},
+		{"schedule", map[string]string{"id": "a", "type": "once"}, false},
+		{"plain", nil, false},
+	} {
+		if got := h.b.Barrier(msg("s", 1, c.rec, "")); got != c.want {
+			t.Errorf("%s: Barrier = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

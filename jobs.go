@@ -2,9 +2,7 @@ package hydra
 
 import (
 	"context"
-
 	"fmt"
-
 	"time"
 
 	"github.com/zsweiter/hydra/domain"
@@ -13,6 +11,10 @@ import (
 func (q *queue) Submit(ctx context.Context, queueName QueueName, job Job) error {
 	if !q.isRunning.Load() {
 		return fmt.Errorf("queue is not running")
+	}
+
+	if err := ValidateGroup(job.Group); err != nil {
+		return err
 	}
 
 	job.Queue = queueName
@@ -46,7 +48,7 @@ func (q *queue) RemoveJob(ctx context.Context, queueName QueueName, jobID string
 		return fmt.Errorf("queue is not running")
 	}
 
-	return q.storage.RemoveJob(ctx, jobID)
+	return q.storage.RemoveJob(ctx, queueName, jobID)
 }
 
 func (q *queue) Handle(queueName QueueName, worker Worker) {

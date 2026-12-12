@@ -28,9 +28,12 @@ const (
 	Descriptor                             // Allow descriptors such as @monthly, @weekly, etc.
 )
 
+// expandedBufPool holds the six fields of a parse. It stores
+// pointers: a slice put in a sync.Pool is boxed, allocating.
 var expandedBufPool = sync.Pool{
 	New: func() any {
-		return make([]string, 6)
+		buf := make([]string, 6)
+		return &buf
 	},
 }
 
@@ -227,8 +230,8 @@ WRAP:
 // restrictions are satisfied by the given time.
 func dayMatches(s *SpecSchedule, t time.Time) bool {
 	var (
-		domMatch bool = 1<<uint(t.Day())&s.Dom > 0
-		dowMatch bool = 1<<uint(t.Weekday())&s.Dow > 0
+		domMatch = 1<<uint(t.Day())&s.Dom > 0
+		dowMatch = 1<<uint(t.Weekday())&s.Dow > 0
 	)
 	if s.Dom&starBit > 0 || s.Dow&starBit > 0 {
 		return domMatch && dowMatch
@@ -338,12 +341,12 @@ func (p CronParser) Parse(pattern string) (Schedule, error) {
 	fields := strings.Fields(pattern)
 
 	// Validate & fill in any omitted or optional fields
-	var err error
-	fields, err = normalizeFields(fields, p.options)
+	buf, err := normalizeFields(fields, p.options)
 	if err != nil {
 		return nil, err
 	}
-	defer expandedBufPool.Put(fields)
+	defer expandedBufPool.Put(buf)
+	fields = *buf
 
 	field := func(field string, r bounds) uint64 {
 		if err != nil {
@@ -382,7 +385,7 @@ func (p CronParser) Parse(pattern string) (Schedule, error) {
 //
 // As part of performing this function, it also validates that the provided
 // fields are compatible with the configured options.
-func normalizeFields(fields []string, options ParseOption) ([]string, error) {
+func normalizeFields(fields []string, options ParseOption) (*[]string, error) {
 	// Validate optionals & add their field to options
 	optionals := 0
 	if options&SecondOptional > 0 {
@@ -428,7 +431,8 @@ func normalizeFields(fields []string, options ParseOption) ([]string, error) {
 
 	// Populate all fields not part of options with their defaults
 	n := 0
-	expandedFields := expandedBufPool.Get().([]string)
+	buf := expandedBufPool.Get().(*[]string)
+	expandedFields := *buf
 	copy(expandedFields, defaults)
 	for i, place := range places {
 		if options&place > 0 {
@@ -436,7 +440,7 @@ func normalizeFields(fields []string, options ParseOption) ([]string, error) {
 			n++
 		}
 	}
-	return expandedFields, nil
+	return buf, nil
 }
 
 // getField returns an Int with the bits set representing all of the times that

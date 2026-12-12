@@ -3,6 +3,7 @@ package natsbroker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -67,7 +68,12 @@ func createStream(t *testing.T, js jetstream.JetStream, name, subject string, re
 	if _, err := js.CreateOrUpdateStream(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { js.DeleteStream(context.Background(), name) })
+	t.Cleanup(func() {
+		// A test that recreates the stream registers it twice.
+		if err := js.DeleteStream(context.Background(), name); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			t.Error(err)
+		}
+	})
 }
 
 func defStreams(streams []testStream) []string {
@@ -94,12 +100,16 @@ func startScheduler(t *testing.T, js jetstream.JetStream, cfg Config) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Consume(ctx, js, cfg, b)
+		if err := Consume(ctx, js, cfg, b); !errors.Is(err, context.Canceled) {
+			t.Errorf("Consume returned %v", err)
+		}
 	}()
 	t.Cleanup(func() {
 		cancel()
 		<-done
-		svc.Stop(context.Background())
+		if err := svc.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
 	})
 
 	for _, name := range cfg.Streams {

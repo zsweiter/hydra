@@ -19,7 +19,7 @@ import (
 // NATS_NKEY_SEED, NATS_USER, NATS_PASSWORD, NATS_TOKEN,
 // NATS_TLS_CA, NATS_TLS_CERT and NATS_TLS_KEY.
 func init() {
-	registerTransport(&transport{name: "nats", schemes: []string{"nats", "tls", "ws", "wss"}, open: openNATS})
+	registerTransport(&transport{name: "nats", schemes: []string{"nats", "tls", "ws", "wss"}, open: openNATS, consumeEnv: []string{"NATS_SUBJECTS"}})
 }
 
 type natsBroker struct {
@@ -38,7 +38,7 @@ func openNATS(_ context.Context, cfg brokerConfig, log logger.Logger) (broker, e
 		return nil, fmt.Errorf("SCHEDULE_PREFIX must be literal NATS subject tokens ending in a dot (e.g. schedule.), got %q", cfg.prefix)
 	}
 	subjects := splitList(getenv("NATS_SUBJECTS"))
-	if len(subjects) == 0 {
+	if len(subjects) == 0 && !cfg.publishOnly {
 		subjects = []string{cfg.prefix + ">"}
 	}
 	for _, s := range subjects {
@@ -79,9 +79,15 @@ func (n *natsBroker) NotReady() string {
 	if !n.nc.IsConnected() {
 		return "nats: " + n.nc.Status().String()
 	}
+
+	if n.cfg.publishOnly {
+		return ""
+	}
+
 	if down := n.health.Down(); len(down) > 0 {
 		return "not consuming: " + strings.Join(down, ",")
 	}
+
 	return ""
 }
 
@@ -90,10 +96,17 @@ func (n *natsBroker) WriteMetrics(w io.Writer) {
 	if n.nc.IsConnected() {
 		connected = 1
 	}
+
 	writeGauge(w, "hydra_nats_connected", "Whether the NATS connection is up.", connected)
 	writeCounter(w, "hydra_nats_reconnects_total", "Times the NATS connection was re-established.", int64(n.nc.Stats().Reconnects))
+	if n.cfg.publishOnly {
+		return // no consumer: its metrics would only read as down
+	}
+
 	writeGauge(w, "hydra_streams_down", "Streams not being consumed: not created yet, or whose consumer is being recreated.", float64(len(n.health.Down())))
 	writeGauge(w, "hydra_consumer_workers", "Consumer workers running: they start with the load and stop when idle.", float64(n.health.Workers()))
+	writeCounter(w, "hydra_group_barrier_waits_total", "Times a change of a group waited for the definitions published before it.", n.health.BarrierWaits())
+	writeCounter(w, "hydra_group_barrier_timeouts_total", "Changes of a group applied before the definitions published earlier, past the wait.", n.health.BarrierTimeouts())
 	writeCounter(w, "hydra_consumer_restarts_total", "Consumers created again after being lost (deleted, or their stream recreated).", n.health.Restarts())
 }
 

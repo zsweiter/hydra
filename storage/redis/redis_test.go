@@ -26,7 +26,15 @@ func testClient(t testing.TB) *redis.Client {
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
 		t.Skipf("Redis not available at %s: %v", addr, err)
 	}
-	t.Cleanup(func() { rdb.FlushDB(context.Background()); rdb.Close() })
+
+	t.Cleanup(func() {
+		if err := rdb.FlushDB(context.Background()).Err(); err != nil {
+			t.Error(err)
+		}
+		if err := rdb.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return rdb
 }
 
@@ -75,7 +83,9 @@ func TestClaimEmptyQueue(t *testing.T) {
 func TestAckJob(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
-	s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "emails"})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "emails"}); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 	if err := s.AckJobs(ctx, []string{leased[0].Job.ID}); err != nil {
 		t.Fatal(err)
@@ -86,7 +96,9 @@ func TestFailJobRetry(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 	job := &domain.Job{ID: "j1", Queue: "emails", MaxAttempts: 3, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 
 	result, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("test error"))
@@ -102,7 +114,9 @@ func TestFailJobDeadLetter(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 	job := &domain.Job{ID: "j1", Queue: "emails", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 
 	result, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("dead"))
@@ -127,7 +141,9 @@ func TestDelayedJobIsNotReady(t *testing.T) {
 	ctx := context.Background()
 
 	future := time.Now().Add(time.Hour)
-	s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future}); err != nil {
+		t.Fatal(err)
+	}
 
 	leased, err := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
 	if err != nil {
@@ -143,7 +159,9 @@ func TestDelayedJobIsPromoted(t *testing.T) {
 	ctx := context.Background()
 
 	future := time.Now().Add(time.Hour)
-	s.SaveJob(ctx, &domain.Job{ID: "due", Queue: "q", RunAt: future})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "due", Queue: "q", RunAt: future}); err != nil {
+		t.Fatal(err)
+	}
 
 	n, err := s.PromoteScheduled(ctx, time.Now(), 10)
 	if err != nil {
@@ -172,7 +190,9 @@ func TestDelayedJobNotPromotedBeforeTime(t *testing.T) {
 	ctx := context.Background()
 
 	future := time.Now().Add(time.Hour)
-	s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future}); err != nil {
+		t.Fatal(err)
+	}
 
 	n, err := s.PromoteScheduled(ctx, time.Now(), 10)
 	if err != nil {
@@ -207,8 +227,12 @@ func TestScheduleSaveLoad(t *testing.T) {
 func TestScheduleDelete(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive})
-	s.DeleteSchedule(ctx, "s1")
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveSchedule(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
 
 	schedules, _ := s.ListSchedules(ctx, storage.ScheduleQuery{Statuses: []domain.ScheduleStatus{domain.ScheduleActive, domain.SchedulePaused}})
 	if len(schedules) != 0 {
@@ -219,8 +243,12 @@ func TestScheduleDelete(t *testing.T) {
 func TestScheduleStatusUpdate(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive})
-	s.UpdateScheduleStatus(ctx, "s1", domain.SchedulePaused)
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateScheduleStatus(ctx, "s1", domain.SchedulePaused); err != nil {
+		t.Fatal(err)
+	}
 
 	sch, err := s.LoadSchedule(ctx, "s1")
 	if err != nil {
@@ -240,9 +268,13 @@ func TestListDLQ(t *testing.T) {
 	ctx := context.Background()
 
 	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
+	if _, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail")); err != nil {
+		t.Fatal(err)
+	}
 
 	dlq, err := s.ListDLQ(ctx, "")
 	if err != nil {
@@ -257,9 +289,13 @@ func TestRequeueDLQ(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
+	if _, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail")); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := s.RequeueDLQ(ctx, "d1"); err != nil {
 		t.Fatal(err)
@@ -281,8 +317,12 @@ func TestRequeueDLQ(t *testing.T) {
 func TestStatsCounts(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
-	s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "q1"})
-	s.SaveJob(ctx, &domain.Job{ID: "j2", Queue: "q1"})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "q1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j2", Queue: "q1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	stats, err := s.Stats(ctx)
 	if err != nil {
@@ -300,8 +340,12 @@ func TestStatsCounts(t *testing.T) {
 func TestRecoverOrphaned(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
-	s.SaveJob(ctx, &domain.Job{ID: "orphan", Queue: "q"})
-	s.ClaimJobs(ctx, "q", "w1", 10, time.Millisecond)
+	if err := s.SaveJob(ctx, &domain.Job{ID: "orphan", Queue: "q"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimJobs(ctx, "q", "w1", 10, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Millisecond)
 
 	recovered, err := s.RecoverOrphaned(ctx, time.Now())
@@ -333,7 +377,9 @@ func TestNextScheduledAt(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 	future := time.Now().Add(time.Hour)
-	s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "future", Queue: "q", RunAt: future}); err != nil {
+		t.Fatal(err)
+	}
 
 	next, err := s.NextScheduledAt(ctx)
 	if err != nil {
@@ -359,7 +405,9 @@ func TestConcurrentSaveAndClaim(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			id := fmt.Sprintf("c-%d", i)
-			s.SaveJob(ctx, &domain.Job{ID: id, Queue: "concurrent"})
+			if err := s.SaveJob(ctx, &domain.Job{ID: id, Queue: "concurrent"}); err != nil {
+				t.Error(err)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -388,8 +436,10 @@ func TestConcurrentScheduleOps(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			id := fmt.Sprintf("s-%d", i)
-			s.SaveSchedule(ctx, &domain.JobSchedule{ID: id, Queue: "q", Status: domain.ScheduleActive,
-				Rule: domain.NewIntervalScheduleRule(time.Minute)})
+			if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: id, Queue: "q", Status: domain.ScheduleActive,
+				Rule: domain.NewIntervalScheduleRule(time.Minute)}); err != nil {
+				t.Error(err)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -406,7 +456,9 @@ func TestClaimOccurrence(t *testing.T) {
 
 	first := time.Now().Add(-time.Second).Truncate(time.Millisecond)
 	second := first.Add(time.Hour)
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive, MaxJobs: 2, NextRunAt: &first})
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive, MaxJobs: 2, NextRunAt: &first}); err != nil {
+		t.Fatal(err)
+	}
 
 	job := func(id string) []*domain.Job {
 		return []*domain.Job{{ID: id, Queue: "q", RunAt: first, MaxAttempts: 3}}
@@ -447,7 +499,9 @@ func TestClaimOccurrence_Concurrent(t *testing.T) {
 	ctx := context.Background()
 
 	due := time.Now().Truncate(time.Millisecond)
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive, NextRunAt: &due})
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleActive, NextRunAt: &due}); err != nil {
+		t.Fatal(err)
+	}
 
 	var wins sync.WaitGroup
 	var mu sync.Mutex
@@ -510,7 +564,9 @@ func TestClaimOccurrence_RequiresActiveSchedule(t *testing.T) {
 	ctx := context.Background()
 
 	due := time.Now().Truncate(time.Millisecond)
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleCancelled, NextRunAt: &due})
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "s1", Queue: "q", Status: domain.ScheduleCancelled, NextRunAt: &due}); err != nil {
+		t.Fatal(err)
+	}
 
 	ok, err := storage.ClaimOne(ctx, s, "s1", due, due.Add(time.Minute), nil)
 	if err != nil || ok {
@@ -522,10 +578,18 @@ func TestListSchedules_History(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "active", Queue: "q", Status: domain.ScheduleActive})
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "done", Queue: "q", Status: domain.ScheduleActive})
-	s.SaveSchedule(ctx, &domain.JobSchedule{ID: "gone", Queue: "other", Status: domain.ScheduleCancelled})
-	s.UpdateScheduleStatus(ctx, "done", domain.ScheduleFinished)
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "active", Queue: "q", Status: domain.ScheduleActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "done", Queue: "q", Status: domain.ScheduleActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSchedule(ctx, &domain.JobSchedule{ID: "gone", Queue: "other", Status: domain.ScheduleCancelled}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateScheduleStatus(ctx, "done", domain.ScheduleFinished); err != nil {
+		t.Fatal(err)
+	}
 
 	active, _ := s.ListSchedules(ctx, storage.ScheduleQuery{Statuses: []domain.ScheduleStatus{domain.ScheduleActive, domain.SchedulePaused}})
 	if len(active) != 1 || active[0].ID != "active" {
@@ -559,7 +623,9 @@ func TestAckJob_KeepsHistory(t *testing.T) {
 
 	sid := "s1"
 	for _, id := range []string{"j1", "j2"} {
-		s.SaveJob(ctx, &domain.Job{ID: id, Queue: "q", RunAt: time.Now().Add(-time.Second), ScheduleID: &sid, MaxAttempts: 1})
+		if err := s.SaveJob(ctx, &domain.Job{ID: id, Queue: "q", RunAt: time.Now().Add(-time.Second), ScheduleID: &sid, MaxAttempts: 1}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	claimed, _ := s.ClaimJobs(ctx, "q", "w", 2, time.Minute)
 	if len(claimed) != 2 {
@@ -567,9 +633,13 @@ func TestAckJob_KeepsHistory(t *testing.T) {
 	}
 	for _, c := range claimed {
 		if c.Job.ID == "j1" {
-			s.AckJobs(ctx, []string{c.Job.ID})
+			if err := s.AckJobs(ctx, []string{c.Job.ID}); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			s.FailJob(ctx, c.Job, fmt.Errorf("boom"))
+			if _, err := s.FailJob(ctx, c.Job, fmt.Errorf("boom")); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -596,8 +666,12 @@ func TestExtendLease(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 
-	s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "q", RunAt: time.Now().Add(-time.Second)})
-	s.ClaimJobs(ctx, "q", "w", 1, 50*time.Millisecond)
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "q", RunAt: time.Now().Add(-time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimJobs(ctx, "q", "w", 1, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := s.ExtendLease(ctx, "j1", time.Minute); err != nil {
 		t.Fatal(err)
@@ -617,9 +691,15 @@ func TestPausedQueues(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 
-	s.SetQueuePaused(ctx, "a", true)
-	s.SetQueuePaused(ctx, "b", true)
-	s.SetQueuePaused(ctx, "a", false)
+	if err := s.SetQueuePaused(ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetQueuePaused(ctx, "b", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetQueuePaused(ctx, "a", false); err != nil {
+		t.Fatal(err)
+	}
 
 	paused, err := s.PausedQueues(ctx)
 	if err != nil {

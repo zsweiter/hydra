@@ -127,7 +127,7 @@ func TestRollbackToMissingRevision(t *testing.T) {
 
 	// Archived, then purged with the history.
 	h.ok(t, charge(2, map[string]string{"action": "put"}, `{"v":2}`))
-	if err := h.svc.Delete(t.Context(), []string{chargeKey + "#1"}); err != nil {
+	if err := h.svc.Remove(t.Context(), []string{chargeKey + "#1"}); err != nil {
 		t.Fatal(err)
 	}
 	res := h.handle(t, charge(3, map[string]string{"action": "rollback"}, ""))

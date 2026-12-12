@@ -1,13 +1,13 @@
 .PHONY: help fmt lint fix test test-all test-integration bench bench-stores loadtest \
-	fuzz e2e e2e-redis e2e-cluster e2e-ackflow bench-scheduler bench-save bench-compare \
+	fuzz e2e e2e-redis e2e-cluster e2e-ackflow e2e-transport bench-scheduler bench-save bench-compare \
 	scheduler scheduler-binaries scheduler-images clean
 
-MODULES := . storage/sqlite storage/redis storage/postgres broker/nats cmd/hydra-scheduler contract/cetest examples
+MODULES := . storage/sqlite storage/redis storage/postgres broker/nats gateway/http gateway/client cmd/hydra-scheduler contract/cetest examples tests/e2e
 
 # hydra-scheduler build settings. One binary and image per store
 # (redis also covers Valkey and Dragonfly). aarch64 is arm64 in
 # Go and Docker platform names.
-VERSION    ?= 0.2.7
+VERSION    ?= 0.3.0
 IMAGE      ?= hydra-scheduler
 STORES     ?= sqlite redis postgres
 PLATFORMS  ?= linux/amd64,linux/arm64
@@ -20,23 +20,29 @@ LDFLAGS    := -s -w -X main.version=$(VERSION)
 BUILDX     := docker buildx build -f $(DOCKERFILE) --build-arg VERSION=$(VERSION) --build-arg EXTRA_TAGS="$(EXTRA_TAGS)"
 
 help:
-	@echo "make scheduler            one binary per store for this machine: $(BIN)/hydra-scheduler-<store>"
-	@echo "make scheduler-STORE      just one, e.g. make scheduler-redis (sqlite needs a C compiler)"
+	@echo "make scheduler            two binaries per store for this machine: $(BIN)/hydra-scheduler-<store>[-http]"
+	@echo "make scheduler-STORE      just one, e.g. make scheduler-redis or scheduler-redis-http (sqlite needs a C compiler)"
 	@echo "make scheduler-binaries   static linux amd64 + arm64 binaries per store in $(BIN)/linux_<arch>/ (Docker)"
-	@echo "make scheduler-images     multi-arch image per store, $(IMAGE):$(VERSION)-<store>; PUSH=1 pushes them"
+	@echo "make scheduler-images     multi-arch images per store, $(IMAGE):$(VERSION)-<store>[-http]; PUSH=1 pushes them"
 	@echo "                          STORES, PLATFORMS, VERSION and IMAGE can be overridden"
 	@echo "make test | test-all | test-integration | bench | fmt | lint | fix | clean"
 	@echo "make bench-stores         storage benchmarks on SQLite, Valkey, Dragonfly and PostgreSQL (Docker)"
 	@echo "make loadtest             fire a peak of LOADTEST schedules due at once (default 1000000)"
 	@echo "make fuzz                 run every fuzz target for FUZZTIME (default 30s) each"
 	@echo "make e2e                  hydra-scheduler end to end on NATS + SQLite (Docker); e2e-redis, e2e-cluster"
+	@echo "make e2e-transport        gateway/client over NATS and over HTTP: e2e, speed, chaos (Docker)"
 	@echo "make bench-save           save benchmarks to bench/baseline.txt; bench-compare diffs against it"
 
 fmt:
 	gofmt -w .
 
+# Every module of the workspace, and hydra-scheduler with -tags
+# http too.
+LINT_MODULES := $(MODULES) tests/fuzz
+
 lint:
-	golangci-lint run ./...
+	@for m in $(LINT_MODULES); do echo "lint $$m"; (cd $$m && golangci-lint run ./...) || exit 1; done
+	cd cmd/hydra-scheduler && golangci-lint run --build-tags http ./...
 
 fix:
 	go fix ./...
@@ -49,6 +55,7 @@ test:
 # test-integration runs them against throwaway containers.
 test-all:
 	@for m in $(MODULES); do (cd $$m && go vet ./... && go test -race ./...) || exit 1; done
+	cd cmd/hydra-scheduler && go vet -tags http ./... && go test -race -tags http ./...
 
 # Throwaway services for the integration tests and store
 # benchmarks. The Valkey cluster uses the host network so its
@@ -114,7 +121,8 @@ FUZZTIME ?= 30s
 FUZZ_TARGETS := contract:FuzzParseDuration contract:FuzzParseDurationExact contract:FuzzFormatDuration \
 	contract:FuzzParseDefinition contract:FuzzParseOccurrence bridge:FuzzDecodeTemplate \
 	bridge:FuzzTemplateRoundTrip bridge:FuzzHandle internal/parsers:FuzzCron internal/parsers:FuzzRRule \
-	domain:FuzzShard
+	domain:FuzzShard gateway/client:FuzzTransportParity gateway/client:FuzzNATSDefinition \
+	gateway/client:FuzzGatewayAnswer
 fuzz:
 	@for t in $(FUZZ_TARGETS); do \
 		pkg=$$(echo $$t | cut -d: -f1); name=$$(echo $$t | cut -d: -f2); echo "== $$pkg $$name"; \
@@ -132,9 +140,14 @@ e2e-redis:
 e2e-cluster:
 	E2E_STORE=redis E2E_INSTANCES=3 E2E_KILL=1 scripts/e2e.sh
 # A producer and a consumer that acks, naks and terminates, with
-# zones, on SQLite (examples/ackflow).
+# zones, on SQLite (tests/e2e/ackflow).
 e2e-ackflow:
 	scripts/e2e-ackflow.sh
+# The same gateway/client code against the standard image (NATS)
+# and the -http one: what fires, speed of each transport, and NATS
+# frozen while producers write (tests/e2e/transport).
+e2e-transport:
+	scripts/e2e-transport.sh
 # The scheduler binary on NATS with each store: a peak, a
 # sustained load and calendar rules (scripts/bench-scheduler.sh,
 # about 70 minutes).
@@ -155,33 +168,38 @@ bench-compare:
 # Native builds with the host toolchain, static like the image
 # so they run on any Linux of the same architecture. Only the
 # SQLite build uses CGO.
-scheduler: $(addprefix scheduler-,$(STORES))
+# The -http builds compile in the HTTP gateway (build tag http).
+scheduler: $(addprefix scheduler-,$(STORES) $(addsuffix -http,$(STORES)))
 
-scheduler-sqlite:
-	CGO_ENABLED=1 go build -trimpath -tags "$(TAGS) hydra_scheduler sqlite sqlite_omit_load_extension" \
+scheduler-sqlite scheduler-sqlite-http: scheduler-sqlite%:
+	CGO_ENABLED=1 go build -trimpath -tags "$(TAGS) hydra_scheduler sqlite sqlite_omit_load_extension $(if $*,http)" \
 		-ldflags "$(LDFLAGS) -linkmode external -extldflags -static" \
-		-o $(BIN)/hydra-scheduler-sqlite ./cmd/hydra-scheduler
+		-o $(BIN)/hydra-scheduler-sqlite$* ./cmd/hydra-scheduler
 
 scheduler-redis scheduler-postgres: scheduler-%:
 	CGO_ENABLED=0 go build -trimpath -tags "$(TAGS) hydra_scheduler $*" -ldflags "$(LDFLAGS)" \
 		-o $(BIN)/hydra-scheduler-$* ./cmd/hydra-scheduler
 
+scheduler-redis-http scheduler-postgres-http: scheduler-%-http:
+	CGO_ENABLED=0 go build -trimpath -tags "$(TAGS) hydra_scheduler $* http" -ldflags "$(LDFLAGS)" \
+		-o $(BIN)/hydra-scheduler-$*-http ./cmd/hydra-scheduler
+
 # Cross-compiled in Docker (tonistiigi/xx, no QEMU needed), so
 # no local cross toolchain is required for arm64.
 scheduler-binaries:
-	@for s in $(STORES); do \
-		$(BUILDX) --build-arg STORE=$$s --platform $(PLATFORMS) --target binary --output type=local,dest=$(BIN) . || exit 1; \
-	done
+	@for s in $(STORES); do for h in 0 1; do \
+		$(BUILDX) --build-arg STORE=$$s --build-arg HTTP=$$h --platform $(PLATFORMS) --target binary --output type=local,dest=$(BIN) . || exit 1; \
+	done; done
 
-# Tags $(IMAGE):$(VERSION)-<store> and $(IMAGE):<store>. Loading
+# Tags $(IMAGE):$(VERSION)-<store>[-http] and $(IMAGE):<store>[-http]. Loading
 # a multi-arch image locally needs Docker's containerd image
 # store; otherwise build with PUSH=1 and IMAGE set to a registry
 # repository.
 scheduler-images:
-	@for s in $(STORES); do \
-		$(BUILDX) --build-arg STORE=$$s --platform $(PLATFORMS) \
-			-t $(IMAGE):$(VERSION)-$$s -t $(IMAGE):$$s $(if $(PUSH),--push,--load) . || exit 1; \
-	done
+	@for s in $(STORES); do for h in "" -http; do \
+		$(BUILDX) --build-arg STORE=$$s --build-arg HTTP=$$([ -n "$$h" ] && echo 1 || echo 0) --platform $(PLATFORMS) \
+			-t $(IMAGE):$(VERSION)-$$s$$h -t $(IMAGE):$$s$$h $(if $(PUSH),--push,--load) . || exit 1; \
+	done; done
 
 clean:
 	rm -rf $(BIN)

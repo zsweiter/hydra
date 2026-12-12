@@ -109,7 +109,11 @@ func BenchmarkIngest(b *testing.B) {
 			if err := svc.Start(context.Background()); err != nil {
 				b.Fatal(err)
 			}
-			defer svc.Stop(context.Background())
+			defer func() {
+				if err := svc.Stop(context.Background()); err != nil {
+					b.Error(err)
+				}
+			}()
 
 			mk := func(round int) []Message {
 				msgs := make([]Message, batch)

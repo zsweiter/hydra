@@ -135,6 +135,12 @@ type Producer interface {
 		schedule Schedule,
 	) error
 
+	CancelSchedule(
+		ctx context.Context,
+		queue QueueName,
+		scheduleID string,
+	) error
+
 	RemoveSchedule(
 		ctx context.Context,
 		queue QueueName,
@@ -405,7 +411,7 @@ sequenceDiagram
     participant Scheduler
     participant Heap
 
-    App->>Queue: RemoveSchedule()
+    App->>Queue: CancelSchedule()
 
     Queue->>Storage: Status = Cancelled
 
@@ -1076,6 +1082,11 @@ PostgreSQL) and the consumer group:
   versioned upserts (see Versioned upserts) make the outcome
   the same, since a change older than the stored one is
   rejected as stale.
+- A change of a whole group is held until the consumer's ack
+  floor, shared by the replicas, reaches it: every definition
+  published before it is processed, wherever it went, so a
+  member created right before is changed too
+  (broker/nats/barrier.go).
 - hydra splits the occurrences by shard (see Running several
   instances): each replica fires only the shards it owns, and
   the atomic claim keeps an occurrence unique while shards

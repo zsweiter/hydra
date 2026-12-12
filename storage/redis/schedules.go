@@ -7,11 +7,12 @@ import (
 	"slices"
 	"sort"
 
+	"time"
+
 	"github.com/redis/go-redis/v9"
 	"github.com/zsweiter/hydra/domain"
 	"github.com/zsweiter/hydra/storage"
 	"github.com/zsweiter/hydra/storage/internal/codec"
-	"time"
 )
 
 func (s *Storage) SaveSchedule(ctx context.Context, schedule *domain.JobSchedule) error {
@@ -23,19 +24,27 @@ func (s *Storage) SaveSchedule(ctx context.Context, schedule *domain.JobSchedule
 // writing in one script needs no WATCH, so a batch of saves
 // goes in one pipeline.
 //
+// The group index of the stored group must be declared before
+// the script reads that group: the caller passes the group it
+// expects (ARGV 7, usually the new one). A schedule moved from
+// another group returns -1 without writing, for the caller to
+// read the stored group and run it again.
+//
 // KEYS: 1 schedule hash, 2 active set, 3 its due index,
 // 4 changed index, 5-7 finished, cancelled and archived
-// indexes.
+// indexes, then the new group's index (when grouped) and the
+// expected old group's (when grouped and not the new one).
 //
 // ARGV: 1 version, 2 status, 3 updated at, 4 next run (0:
-// unset), 5 ID, then the hash fields and values.
+// unset), 5 ID, 6 group, 7 expected old group, then the hash
+// fields and values.
 var saveScript = redis.NewScript(fmt.Sprintf(`
 	local version = tonumber(ARGV[1])
-	if version > 0 then
-		local stored = tonumber(redis.call('HGET', KEYS[1], 'version') or '0') or 0
-		if stored >= version then return 0 end
-	end
-	redis.call('HSET', KEYS[1], unpack(ARGV, 6, #ARGV))
+	local stored = redis.call('HMGET', KEYS[1], 'version', 'group')
+	if version > 0 and (tonumber(stored[1] or '0') or 0) >= version then return 0 end
+	local group, known, old = ARGV[6], ARGV[7], stored[2] or ''
+	if old ~= '' and old ~= group and old ~= known then return -1 end
+	redis.call('HSET', KEYS[1], unpack(ARGV, 8, #ARGV))
 
 	local status, id = tonumber(ARGV[2]), ARGV[5]
 	local history = {%[3]d, %[4]d, %[5]d}
@@ -60,9 +69,22 @@ var saveScript = redis.NewScript(fmt.Sprintf(`
 		redis.call('ZREM', KEYS[3], id)
 		redis.call('ZREM', KEYS[4], id)
 	end
+
+	local k = 8
+	if group ~= '' then
+		redis.call('ZADD', KEYS[8], 0, id)
+		k = 9
+	end
+	if old ~= '' and old ~= group then
+		redis.call('ZREM', KEYS[k], id)
+	end
 	return 1
 `, int(domain.ScheduleActive), int(domain.SchedulePaused),
 	int(domain.ScheduleFinished), int(domain.ScheduleCancelled), int(domain.ScheduleArchived)))
+
+// saveRetries bounds the reruns of a save whose schedule
+// changed group meanwhile, each time again.
+const saveRetries = 5
 
 func (s *Storage) SaveSchedules(ctx context.Context, schedules []*domain.JobSchedule) ([]error, error) {
 	errs := make([]error, len(schedules))
@@ -79,9 +101,11 @@ func (s *Storage) SaveSchedules(ctx context.Context, schedules []*domain.JobSche
 		schedule.UpdatedAt = time.UnixMilli(now)
 
 		args := []any{schedule.Version, int(schedule.Status), now, millisOrZero(schedule.NextRunAt), schedule.ID,
+			schedule.Group, schedule.Group,
 			"id", schedule.ID,
 			"name", schedule.Name,
 			"queue", schedule.Queue,
+			"group", schedule.Group,
 			"data", schedule.Data,
 			"metadata", codec.MarshalMap(schedule.Metadata),
 			"rule_type", string(schedule.Rule.Type),
@@ -103,25 +127,94 @@ func (s *Storage) SaveSchedules(ctx context.Context, schedules []*domain.JobSche
 			"created_at", schedule.CreatedAt.UnixMilli(),
 			"updated_at", now,
 		}
-		calls[i] = scriptCall{
-			keys: []string{
-				s.k.schedule(schedule.ID), s.k.activeSchedules(), s.k.due(domain.ScheduleShard(schedule.ID)), s.k.changed(),
-				s.k.status(domain.ScheduleFinished), s.k.status(domain.ScheduleCancelled), s.k.status(domain.ScheduleArchived),
-			},
-			args: args,
-		}
+		calls[i] = scriptCall{keys: s.saveKeys(schedule.ID, schedule.Group, schedule.Group), args: args}
 	}
 
 	results, err := s.runScripts(ctx, saveScript, calls)
 	if err != nil {
 		return nil, err
 	}
+
+	// Schedules moved from another group: run again expecting
+	// the group stored.
+	for range saveRetries {
+		var moved []int
+		for i, n := range results {
+			if n == -1 {
+				moved = append(moved, i)
+			}
+		}
+		if len(moved) == 0 {
+			break
+		}
+		ids := make([]string, len(moved))
+		for j, i := range moved {
+			ids[j] = schedules[i].ID
+		}
+		olds, err := s.scheduleGroups(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		again := make([]scriptCall, len(moved))
+		for j, i := range moved {
+			sch := schedules[i]
+			calls[i].args[6] = olds[j]
+			calls[i].keys = s.saveKeys(sch.ID, sch.Group, olds[j])
+			again[j] = calls[i]
+		}
+		got, err := s.runScripts(ctx, saveScript, again)
+		if err != nil {
+			return nil, err
+		}
+		for j, i := range moved {
+			results[i] = got[j]
+		}
+	}
+
 	for i, n := range results {
-		if n == 0 {
+		switch n {
+		case 0:
 			errs[i] = storage.ErrStaleVersion
+		case -1:
+			errs[i] = fmt.Errorf("save schedule %s: its group keeps changing", schedules[i].ID)
 		}
 	}
 	return errs, nil
+}
+
+// saveKeys returns the KEYS of saveScript for a schedule saved
+// in group, expected stored in known.
+func (s *Storage) saveKeys(id, group, known string) []string {
+	keys := []string{
+		s.k.schedule(id), s.k.activeSchedules(), s.k.due(domain.ScheduleShard(id)), s.k.changed(),
+		s.k.status(domain.ScheduleFinished), s.k.status(domain.ScheduleCancelled), s.k.status(domain.ScheduleArchived),
+	}
+
+	if group != "" {
+		keys = append(keys, s.k.groupSchedules(group))
+	}
+
+	if known != "" && known != group {
+		keys = append(keys, s.k.groupSchedules(known))
+	}
+
+	return keys
+}
+
+// scheduleGroups returns the stored group of each schedule,
+// "" for an ungrouped or missing one.
+func (s *Storage) scheduleGroups(ctx context.Context, ids []string) ([]string, error) {
+	vals, err := s.hmget(ctx, s.k.schedule, ids, "group")
+	if err != nil {
+		return nil, err
+	}
+
+	groups := make([]string, len(ids))
+	for i, v := range vals {
+		groups[i] = asString(v[0])
+	}
+
+	return groups, nil
 }
 
 // scriptCall is one run of a script in a pipeline.
@@ -201,12 +294,12 @@ func (s *Storage) index(ctx context.Context, pipe redis.Pipeliner, id string, st
 //
 // KEYS: 1 schedule hash, 2 its due index, 3 finished index,
 // 4 active set, 5 changed index, 6 scheduled jobs, 7 queues,
-// 8 the schedule's jobs index, then per job its hash and ready
-// list.
+// 8 the schedule's jobs index, then per job its hash, ready
+// list and, when grouped, its group's jobs index.
 //
 // ARGV: 1 expected, 2 next (0: none), 3 now, 4 generated,
 // 5 schedule ID, 6 job count, then per job: ID, queue, run at,
-// created at, field count, fields and values.
+// created at, grouped (0/1), field count, fields and values.
 var claimScript = redis.NewScript(fmt.Sprintf(`
 	local st = redis.call('HMGET', KEYS[1], 'status', 'next_run_at', 'generated_jobs', 'max_jobs')
 	if not st[1] or tonumber(st[1]) ~= %d then return 0 end
@@ -229,18 +322,24 @@ var claimScript = redis.NewScript(fmt.Sprintf(`
 		redis.call('ZADD', KEYS[2], ARGV[2], ARGV[5])
 	end
 
-	local a = 7
+	local a, k = 7, 9
 	for j = 1, tonumber(ARGV[6]) do
-		local id, queue, runAt, created, n = ARGV[a], ARGV[a + 1], tonumber(ARGV[a + 2]), ARGV[a + 3], tonumber(ARGV[a + 4])
-		redis.call('HSET', KEYS[7 + 2 * j], unpack(ARGV, a + 5, a + 4 + 2 * n))
+		local id, queue, runAt, created = ARGV[a], ARGV[a + 1], tonumber(ARGV[a + 2]), ARGV[a + 3]
+		local grouped, n = ARGV[a + 4] == '1', tonumber(ARGV[a + 5])
+		redis.call('HSET', KEYS[k], unpack(ARGV, a + 6, a + 5 + 2 * n))
 		if runAt > now then
 			redis.call('ZADD', KEYS[6], runAt, id)
 		else
-			redis.call('LPUSH', KEYS[8 + 2 * j], id)
+			redis.call('LPUSH', KEYS[k + 1], id)
 		end
 		redis.call('SADD', KEYS[7], queue)
 		redis.call('ZADD', KEYS[8], created, id)
-		a = a + 5 + 2 * n
+		k = k + 2
+		if grouped then
+			redis.call('ZADD', KEYS[k], created, id)
+			k = k + 1
+		end
+		a = a + 6 + 2 * n
 	end
 	return 1
 `, int(domain.ScheduleActive), int(domain.ScheduleFinished)))
@@ -265,12 +364,19 @@ func (s *Storage) ClaimOccurrences(ctx context.Context, claims []storage.Claim) 
 			s.k.status(domain.ScheduleFinished), s.k.activeSchedules(), s.k.changed(),
 			s.k.scheduled(), s.k.queues(), s.k.scheduleJobs(c.ScheduleID),
 		}
+
 		args := []any{c.Expected.UnixMilli(), nextMs, now.UnixMilli(), c.Generated, c.ScheduleID, len(c.Jobs)}
 		for _, job := range c.Jobs {
 			stampJob(job, now)
 			fields := jobFields(job)
 			keys = append(keys, s.k.job(job.ID), s.k.ready(job.Queue))
-			args = append(args, job.ID, job.Queue, job.RunAt.UnixMilli(), job.CreatedAt.UnixMilli(), len(fields)/2)
+			grouped := 0
+			if job.Group != "" {
+				keys = append(keys, s.k.groupJobs(job.Group))
+				grouped = 1
+			}
+
+			args = append(args, job.ID, job.Queue, job.RunAt.UnixMilli(), job.CreatedAt.UnixMilli(), grouped, len(fields)/2)
 			args = append(args, fields...)
 		}
 		calls[i] = scriptCall{keys, args}
@@ -280,29 +386,42 @@ func (s *Storage) ClaimOccurrences(ctx context.Context, claims []storage.Claim) 
 	if err != nil {
 		return nil, err
 	}
+
 	for i, n := range results {
 		result[i] = n == 1
 	}
+
 	return result, nil
 }
 
-func (s *Storage) DeleteSchedule(ctx context.Context, scheduleID string) error {
+func (s *Storage) RemoveSchedule(ctx context.Context, scheduleID string) error {
+	// The group is read first: a save moving the schedule to
+	// another group meanwhile can leave a stale entry, which the
+	// group readers check against the hash.
+	group, err := s.rdb.HGet(ctx, s.k.schedule(scheduleID), "group").Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+
 	pipe := s.rdb.TxPipeline()
 	pipe.Del(ctx, s.k.schedule(scheduleID), s.k.scheduleJobs(scheduleID))
+	if group != "" {
+		pipe.ZRem(ctx, s.k.groupSchedules(group), scheduleID)
+	}
 	pipe.SRem(ctx, s.k.activeSchedules(), scheduleID)
 	pipe.ZRem(ctx, s.k.due(domain.ScheduleShard(scheduleID)), scheduleID)
 	pipe.ZRem(ctx, s.k.changed(), scheduleID)
 	for _, st := range historyStatuses {
 		pipe.ZRem(ctx, s.k.status(st), scheduleID)
 	}
-	_, err := pipe.Exec(ctx)
+	_, err = pipe.Exec(ctx)
 	return err
 }
 
-// DeleteSchedules removes several schedules and their indexes
-// in one transaction (see storage.ScheduleBatchDeleter).
+// RemoveSchedules removes several schedules and their indexes
+// in one transaction (see storage.ScheduleBatchRemover).
 // Missing IDs are ignored.
-func (s *Storage) DeleteSchedules(ctx context.Context, ids []string) error {
+func (s *Storage) RemoveSchedules(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -317,9 +436,16 @@ func (s *Storage) DeleteSchedules(ctx context.Context, ids []string) error {
 		byShard[sh] = append(byShard[sh], id)
 	}
 
+	// Read first, as RemoveSchedule does.
+	groups, err := s.scheduleGroups(ctx, ids)
+	if err != nil {
+		return err
+	}
+
 	pipe := s.rdb.TxPipeline()
 	pipe.Del(ctx, hashes...)
 	pipe.SRem(ctx, s.k.activeSchedules(), members...)
+	s.unindexGroups(ctx, pipe, s.k.groupSchedules, ids, groups)
 	for sh, m := range byShard {
 		pipe.ZRem(ctx, s.k.due(sh), m...)
 	}
@@ -327,8 +453,22 @@ func (s *Storage) DeleteSchedules(ctx context.Context, ids []string) error {
 	for _, st := range historyStatuses {
 		pipe.ZRem(ctx, s.k.status(st), members...)
 	}
-	_, err := pipe.Exec(ctx)
+	_, err = pipe.Exec(ctx)
 	return err
+}
+
+// unindexGroups queues the removal of ids from the index
+// (schedules or jobs) of their groups, one ZREM per group.
+func (s *Storage) unindexGroups(ctx context.Context, pipe redis.Pipeliner, index func(string) string, ids, groups []string) {
+	byGroup := make(map[string][]any)
+	for i, g := range groups {
+		if g != "" {
+			byGroup[g] = append(byGroup[g], ids[i])
+		}
+	}
+	for g, m := range byGroup {
+		pipe.ZRem(ctx, index(g), m...)
+	}
 }
 
 // scheduleFields are the schedule hash fields read back, in
@@ -339,11 +479,11 @@ var scheduleFields = []string{
 	"id", "name", "queue", "rule_type", "rule_expression", "rule_interval_ms", "rule_interval_nanos",
 	"start_at", "end_at", "timezone", "rule_offset_nanos", "status", "misfire_policy",
 	"last_run_at", "next_run_at", "priority", "max_jobs", "generated_jobs", "version",
-	"created_at", "updated_at",
+	"created_at", "updated_at", "group",
 	"data", "metadata",
 }
 
-const lightFieldCount = 21
+const lightFieldCount = 22
 
 // lightFields are scheduleFields without the payload.
 var lightFields = scheduleFields[:lightFieldCount]
@@ -371,6 +511,7 @@ const (
 	fVersion
 	fCreatedAt
 	fUpdatedAt
+	fGroup
 	fData
 	fMetadata
 )
@@ -399,6 +540,7 @@ func parseScheduleValues(v []any) *domain.JobSchedule {
 		ID:            str(fID),
 		Name:          str(fName),
 		Queue:         str(fQueue),
+		Group:         str(fGroup),
 		Priority:      int(num(fPriority)),
 		MaxJobs:       int(num(fMaxJobs)),
 		GeneratedJobs: int(num(fGeneratedJobs)),
@@ -481,8 +623,9 @@ func (s *Storage) LoadSchedule(ctx context.Context, scheduleID string) (*domain.
 
 	sch := parseScheduleValues(values)
 	if sch == nil {
-		return nil, fmt.Errorf("schedule not found: %s", scheduleID)
+		return nil, fmt.Errorf("%w: %s", storage.ErrScheduleNotFound, scheduleID)
 	}
+
 	return sch, nil
 }
 
@@ -516,6 +659,16 @@ func (s *Storage) ListSchedules(ctx context.Context, q storage.ScheduleQuery) ([
 	}
 	matches := func(sch *domain.JobSchedule) bool {
 		return slices.Contains(statuses, sch.Status) && (q.Queue == "" || sch.Queue == q.Queue)
+	}
+
+	if q.Group != "" {
+		result, err := s.listGroupSchedules(ctx, q.Group, matches)
+		if err != nil {
+			return nil, err
+		}
+
+		sortSchedules(result)
+		return page(result, q.Offset, q.Limit), nil
 	}
 
 	var result []*domain.JobSchedule
@@ -561,11 +714,16 @@ func (s *Storage) ListSchedules(ctx context.Context, q storage.ScheduleQuery) ([
 		}
 	}
 
+	sortSchedules(result)
+	return page(result, q.Offset, q.Limit), nil
+}
+
+// sortSchedules sorts newest update first, then by ID.
+func sortSchedules(result []*domain.JobSchedule) {
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].UpdatedAt.Equal(result[j].UpdatedAt) {
 			return result[i].ID < result[j].ID
 		}
 		return result[i].UpdatedAt.After(result[j].UpdatedAt)
 	})
-	return page(result, q.Offset, q.Limit), nil
 }

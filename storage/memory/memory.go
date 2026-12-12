@@ -129,34 +129,33 @@ func (s *Storage) claimLocked(c storage.Claim) bool {
 	return true
 }
 
-func (s *Storage) RemoveJob(_ context.Context, jobID string) error {
+func (s *Storage) RemoveJob(_ context.Context, queue domain.QueueName, jobID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, leased := s.leases[jobID]; leased {
-		return fmt.Errorf("cannot remove processing job: %s", jobID)
+	if entry, leased := s.leases[jobID]; leased && entry.job.Queue == queue {
+		return fmt.Errorf("%w: %s", storage.ErrJobNotRemovable, jobID)
 	}
 
-	for queue, jobs := range s.ready {
-		for i, j := range jobs {
-			if j.ID == jobID {
-				s.ready[queue] = append(jobs[:i], jobs[i+1:]...)
-				if len(s.ready[queue]) == 0 {
-					delete(s.ready, queue)
-				}
-				return nil
+	jobs := s.ready[queue]
+	for i, j := range jobs {
+		if j.ID == jobID {
+			s.ready[queue] = append(jobs[:i], jobs[i+1:]...)
+			if len(s.ready[queue]) == 0 {
+				delete(s.ready, queue)
 			}
+			return nil
 		}
 	}
 
 	for i, j := range s.scheduled {
-		if j.ID == jobID {
+		if j.ID == jobID && j.Queue == queue {
 			s.scheduled = append(s.scheduled[:i], s.scheduled[i+1:]...)
 			return nil
 		}
 	}
 
-	return fmt.Errorf("job not found: %s", jobID)
+	return fmt.Errorf("%w: %s", storage.ErrJobNotFound, jobID)
 }
 
 func (s *Storage) ClaimJobs(_ context.Context, queue domain.QueueName, workerID string, n int, ttl time.Duration) ([]storage.LeasedJob, error) {
@@ -332,7 +331,7 @@ func (s *Storage) SaveSchedules(_ context.Context, schedules []*domain.JobSchedu
 	return errs, nil
 }
 
-func (s *Storage) DeleteSchedule(_ context.Context, scheduleID string) error {
+func (s *Storage) RemoveSchedule(_ context.Context, scheduleID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.schedules, scheduleID)
@@ -410,9 +409,9 @@ func (s *Storage) LoadSchedulesLight(_ context.Context, ids []string) ([]*domain
 	return result, nil
 }
 
-// DeleteSchedules removes schedules permanently (see
-// storage.ScheduleBatchDeleter).
-func (s *Storage) DeleteSchedules(_ context.Context, ids []string) error {
+// RemoveSchedules removes schedules permanently (see
+// storage.ScheduleBatchRemover).
+func (s *Storage) RemoveSchedules(_ context.Context, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range ids {
@@ -480,8 +479,9 @@ func (s *Storage) LoadSchedule(_ context.Context, scheduleID string) (*domain.Jo
 
 	sch, ok := s.schedules[scheduleID]
 	if !ok {
-		return nil, fmt.Errorf("schedule not found: %s", scheduleID)
+		return nil, fmt.Errorf("%w: %s", storage.ErrScheduleNotFound, scheduleID)
 	}
+
 	copy := *sch
 	return &copy, nil
 }
@@ -561,6 +561,7 @@ func (s *Storage) ListSchedules(_ context.Context, q storage.ScheduleQuery) ([]*
 	var matched []*domain.JobSchedule
 	for _, sch := range s.schedules {
 		if (q.Queue == "" || sch.Queue == q.Queue) &&
+			(q.Group == "" || sch.Group == q.Group) &&
 			(len(q.Statuses) == 0 || slices.Contains(q.Statuses, sch.Status)) {
 			copy := *sch
 			matched = append(matched, &copy)
@@ -572,6 +573,7 @@ func (s *Storage) ListSchedules(_ context.Context, q storage.ScheduleQuery) ([]*
 		}
 		return matched[i].UpdatedAt.After(matched[j].UpdatedAt)
 	})
+
 	return page(matched, q.Offset, q.Limit), nil
 }
 
@@ -584,17 +586,84 @@ func (s *Storage) ListJobs(_ context.Context, q storage.JobQuery) ([]*domain.Job
 		before = time.Now().Add(time.Millisecond)
 	}
 
+	if q.ScheduleID == "" && q.Group == "" {
+		return nil, nil
+	}
+
 	var matched []*domain.Job
 	for _, job := range s.jobs {
-		if job.ScheduleID != nil && *job.ScheduleID == q.ScheduleID &&
+		if (q.ScheduleID == "" || (job.ScheduleID != nil && *job.ScheduleID == q.ScheduleID)) &&
+			(q.Group == "" || job.Group == q.Group) &&
 			job.UpdatedAt.Before(before) &&
 			(len(q.Statuses) == 0 || slices.Contains(q.Statuses, job.Status)) {
 			copy := *job
 			matched = append(matched, &copy)
 		}
 	}
+
 	sort.Slice(matched, func(i, j int) bool { return matched[i].UpdatedAt.After(matched[j].UpdatedAt) })
 	return page(matched, 0, q.Limit), nil
+}
+
+// GroupMembers returns the IDs of the schedules of a group, in
+// ID order (see storage.ScheduleStore).
+func (s *Storage) GroupMembers(_ context.Context, q storage.MemberQuery) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if q.Group == "" {
+		return nil, nil
+	}
+
+	var ids []string
+	for id, sch := range s.schedules {
+		if sch.Group == q.Group && id > q.After &&
+			(len(q.Statuses) == 0 || slices.Contains(q.Statuses, sch.Status)) {
+			ids = append(ids, id)
+		}
+	}
+
+	slices.Sort(ids)
+	return page(ids, 0, q.Limit), nil
+}
+
+// GroupScheduleCounts counts the schedules of a group by
+// status.
+func (s *Storage) GroupScheduleCounts(_ context.Context, group string) (map[domain.ScheduleStatus]int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if group == "" {
+		return map[domain.ScheduleStatus]int64{}, nil
+	}
+
+	counts := map[domain.ScheduleStatus]int64{}
+	for _, sch := range s.schedules {
+		if sch.Group == group {
+			counts[sch.Status]++
+		}
+	}
+
+	return counts, nil
+}
+
+// GroupJobCounts counts the jobs of a group by status.
+func (s *Storage) GroupJobCounts(_ context.Context, group string) (map[domain.JobStatus]int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if group == "" {
+		return map[domain.JobStatus]int64{}, nil
+	}
+
+	counts := map[domain.JobStatus]int64{}
+	for _, job := range s.jobs {
+		if job.Group == group {
+			counts[job.Status]++
+		}
+	}
+
+	return counts, nil
 }
 
 func (s *Storage) UpdatePendingJobData(_ context.Context, scheduleID string, data []byte) (int, error) {
@@ -636,6 +705,7 @@ func (s *Storage) InterruptRunningJobs(_ context.Context, scheduleID string, dat
 		}
 		s.leases[id] = entry
 	}
+
 	return ids, nil
 }
 
@@ -647,6 +717,7 @@ func (s *Storage) ReleaseJob(_ context.Context, jobID string) error {
 	if !ok {
 		return fmt.Errorf("lease not found: %s", jobID)
 	}
+
 	delete(s.leases, jobID)
 	job := s.withNextData(entry)
 	job.Status = domain.StatusPending
@@ -663,6 +734,7 @@ func (s *Storage) withNextData(entry leaseEntry) *domain.Job {
 	if !entry.interrupted {
 		return entry.job
 	}
+
 	next := *entry.job
 	next.Data = entry.next
 	s.jobs[next.ID] = &next
@@ -677,6 +749,7 @@ func (s *Storage) SetQueuePaused(_ context.Context, queue domain.QueueName, paus
 	} else {
 		delete(s.paused, queue)
 	}
+
 	return nil
 }
 
@@ -687,6 +760,7 @@ func (s *Storage) PausedQueues(_ context.Context) ([]domain.QueueName, error) {
 	for q := range s.paused {
 		result = append(result, q)
 	}
+
 	return result, nil
 }
 
@@ -694,10 +768,12 @@ func page[T any](items []T, offset, limit int) []T {
 	if offset >= len(items) {
 		return nil
 	}
+
 	items = items[offset:]
 	if limit > 0 && limit < len(items) {
 		items = items[:limit]
 	}
+
 	return items
 }
 
@@ -708,6 +784,7 @@ func (s *Storage) NextScheduledAt(_ context.Context) (time.Time, error) {
 	if len(s.scheduled) == 0 {
 		return time.Time{}, nil
 	}
+
 	return s.scheduled[0].RunAt, nil
 }
 
@@ -719,6 +796,7 @@ func (s *Storage) Stats(_ context.Context) (storage.Stats, error) {
 	for q, jobs := range s.ready {
 		readyCount[q] = int64(len(jobs))
 	}
+
 	return storage.Stats{
 		ReadyCount:     readyCount,
 		ScheduledCount: int64(len(s.scheduled)),
@@ -742,6 +820,7 @@ func (s *Storage) insertScheduled(job *domain.Job) {
 	idx := sort.Search(len(s.scheduled), func(i int) bool {
 		return s.scheduled[i].RunAt.After(job.RunAt)
 	})
+
 	s.scheduled = append(s.scheduled, nil)
 	copy(s.scheduled[idx+1:], s.scheduled[idx:])
 	s.scheduled[idx] = job

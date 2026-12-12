@@ -56,7 +56,11 @@ func newBridge(t *testing.T) (*bridge.Bridge, *publisher) {
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() {
+		if err := svc.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
 	return b, pub
 }
 
@@ -169,7 +173,9 @@ func TestSDKDefinitionRoundTrip(t *testing.T) {
 // content-type; both must be accepted and kept.
 func TestSDKContentTypeHeader(t *testing.T) {
 	def := definition("evt-2")
-	def.SetData("application/json", []byte(`{"a":1}`))
+	if err := def.SetData("application/json", []byte(`{"a":1}`)); err != nil {
+		t.Fatal(err)
+	}
 	msg := encode(t, "billing", def, 1)
 	if msg.Header.Get("ce-datacontenttype") == "" && msg.Header.Get("content-type") == "" {
 		t.Fatalf("SDK wrote no content type: %v", msg.Header)
@@ -189,7 +195,9 @@ func TestSDKContentTypeHeader(t *testing.T) {
 // acknowledged and ignored like any other, never scheduled.
 func TestSDKStructuredModeIsIgnored(t *testing.T) {
 	def := definition("evt-3")
-	def.SetData("application/json", []byte(`{"a":1}`))
+	if err := def.SetData("application/json", []byte(`{"a":1}`)); err != nil {
+		t.Fatal(err)
+	}
 
 	var body bytes.Buffer
 	ctx := binding.WithForceStructured(context.Background())

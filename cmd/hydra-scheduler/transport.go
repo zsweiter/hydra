@@ -22,6 +22,9 @@ type transport struct {
 	name    string
 	schemes []string
 	open    func(ctx context.Context, cfg brokerConfig, log logger.Logger) (broker, error)
+	// consumeEnv are its settings that only consuming uses,
+	// refused when definitions come over HTTP.
+	consumeEnv []string
 }
 
 // brokerConfig holds the settings every transport takes.
@@ -48,6 +51,10 @@ type brokerConfig struct {
 	// drain bounds how long definitions already received are
 	// still processed once shutdown starts (SHUTDOWN_TIMEOUT).
 	drain time.Duration
+	// publishOnly: definitions come over HTTP (GATEWAY_ADDR),
+	// so the broker only publishes occurrences and Consume is
+	// never called.
+	publishOnly bool
 }
 
 // broker is a connected transport.
@@ -57,7 +64,8 @@ type broker interface {
 	// Consume feeds definitions to h until ctx ends, then
 	// finishes those already received within brokerConfig.drain.
 	Consume(ctx context.Context, h handler) error
-	// NotReady returns why it cannot consume or publish, or "".
+	// NotReady returns why it cannot consume or publish (only
+	// publish when publishOnly), or "".
 	NotReady() string
 	// WriteMetrics writes its own metrics in the Prometheus
 	// text format.

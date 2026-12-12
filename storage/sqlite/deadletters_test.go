@@ -20,7 +20,9 @@ func TestFailJobDeadLetter(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 	job := &domain.Job{ID: "j1", Queue: "emails", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 
 	result, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("dead"))
@@ -42,9 +44,13 @@ func TestListDLQ(t *testing.T) {
 
 	// Fail job to create DLQ entry
 	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
+	if _, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail")); err != nil {
+		t.Fatal(err)
+	}
 
 	dlq, err := s.ListDLQ(ctx, "")
 	if err != nil {
@@ -60,9 +66,13 @@ func TestRequeueDLQ(t *testing.T) {
 	ctx := context.Background()
 
 	job := &domain.Job{ID: "d1", Queue: "q", MaxAttempts: 1, Attempts: 1, Backoff: domain.DefaultBackoff()}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "q", "w1", 10, time.Minute)
-	s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail"))
+	if _, err := s.FailJob(ctx, leased[0].Job, fmt.Errorf("fail")); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := s.RequeueDLQ(ctx, "d1"); err != nil {
 		t.Fatal(err)
@@ -84,9 +94,15 @@ func TestPausedQueues(t *testing.T) {
 	s := newDB(t)
 	ctx := context.Background()
 
-	s.SetQueuePaused(ctx, "a", true)
-	s.SetQueuePaused(ctx, "b", true)
-	s.SetQueuePaused(ctx, "a", false)
+	if err := s.SetQueuePaused(ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetQueuePaused(ctx, "b", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetQueuePaused(ctx, "a", false); err != nil {
+		t.Fatal(err)
+	}
 
 	paused, err := s.PausedQueues(ctx)
 	if err != nil {

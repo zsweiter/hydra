@@ -10,7 +10,7 @@ func TestUpsertScheduleZone(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { q.Stop(ctx) })
+	t.Cleanup(func() { stopQueue(t, ctx, q) })
 
 	conflict := NewJobSchedule("c", "report", nil,
 		RRuleRule("DTSTART;TZID=Europe/Madrid:20260105T090000\nFREQ=DAILY").WithTimezone("America/Santiago"))

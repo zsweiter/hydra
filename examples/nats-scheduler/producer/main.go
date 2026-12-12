@@ -36,7 +36,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer nc.Drain()
+	defer func() {
+		if err := nc.Drain(); err != nil {
+			log.Print(err)
+		}
+	}()
 
 	js, err := jetstream.New(nc)
 	if err != nil {

@@ -58,10 +58,11 @@ func saveJob(ctx context.Context, db execer, job *domain.Job) error {
 			backoff_max_ms,
 			schedule_id,
 			idempotency_key,
+			group_name,
 			created_at,
 			updated_at
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			queue = excluded.queue,
@@ -77,6 +78,7 @@ func saveJob(ctx context.Context, db execer, job *domain.Job) error {
 			backoff_max_ms = excluded.backoff_max_ms,
 			schedule_id = excluded.schedule_id,
 			idempotency_key = excluded.idempotency_key,
+			group_name = excluded.group_name,
 			updated_at = excluded.updated_at
 	`
 
@@ -98,6 +100,7 @@ func saveJob(ctx context.Context, db execer, job *domain.Job) error {
 		job.Backoff.MaxMs,
 		nilStr(job.ScheduleID),
 		job.IdempotencyKey,
+		job.Group,
 		job.CreatedAt.UnixMilli(),
 		job.UpdatedAt.UnixMilli(),
 	)
@@ -105,23 +108,32 @@ func saveJob(ctx context.Context, db execer, job *domain.Job) error {
 	return err
 }
 
-func (s *Storage) RemoveJob(ctx context.Context, jobID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM ha_jobs WHERE id = ? AND status NOT IN ('processing','completed')`, jobID)
+func (s *Storage) RemoveJob(ctx context.Context, queue domain.QueueName, jobID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM ha_jobs WHERE id = ? AND queue = ? AND status NOT IN ('processing','completed')`, jobID, string(queue))
 	if err != nil {
 		return err
 	}
 
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("job not found or already processing: %s", jobID)
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
 	}
 
-	return nil
+	var one int
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM ha_jobs WHERE id = ? AND queue = ?`, jobID, string(queue)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %s", storage.ErrJobNotFound, jobID)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return fmt.Errorf("%w: %s", storage.ErrJobNotRemovable, jobID)
 }
 
 const jobColumns = `id, name, queue, data, metadata, run_at, priority, status,
 	attempts, max_attempts, backoff_type, backoff_base_ms, backoff_max_ms,
-	schedule_id, idempotency_key, created_at, updated_at`
+	schedule_id, idempotency_key, group_name, created_at, updated_at`
 
 func scanJob(row scanner) (*domain.Job, error) {
 	job := &domain.Job{}
@@ -133,7 +145,7 @@ func scanJob(row scanner) (*domain.Job, error) {
 	if err := row.Scan(
 		&job.ID, &job.Name, &job.Queue, &job.Data, &meta, &runAt, &job.Priority, &statusStr,
 		&job.Attempts, &job.MaxAttempts, &backoffType, &job.Backoff.BaseMs, &job.Backoff.MaxMs,
-		&schedID, &job.IdempotencyKey, &createdAt, &updatedAt,
+		&schedID, &job.IdempotencyKey, &job.Group, &createdAt, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -156,13 +168,33 @@ func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.J
 		before = time.Now().Add(time.Millisecond)
 	}
 
-	where := `WHERE schedule_id = ? AND updated_at < ?`
-	args := []any{q.ScheduleID, before.UnixMilli()}
+	if q.ScheduleID == "" && q.Group == "" {
+		return nil, nil
+	}
+
+	where := `WHERE updated_at < ?`
+	args := []any{before.UnixMilli()}
+	if q.ScheduleID != "" {
+		where += ` AND schedule_id = ?`
+		args = append(args, q.ScheduleID)
+	}
+	if q.Group != "" {
+		where += ` AND group_name = ? AND group_name <> ''`
+		args = append(args, q.Group)
+	}
+
 	if len(q.Statuses) > 0 {
-		where += ` AND status IN (` + placeholders(len(q.Statuses)) + `)`
+		var stored []any
 		for _, st := range q.Statuses {
-			args = append(args, st.String())
+			stored = append(stored, st.String())
+			// A job not yet due is stored as 'scheduled': pending,
+			// as the other stores read it.
+			if st == domain.StatusPending {
+				stored = append(stored, "scheduled")
+			}
 		}
+		where += ` AND status IN (` + placeholders(len(stored)) + `)`
+		args = append(args, stored...)
 	}
 	args = append(args, limitOrAll(q.Limit))
 
@@ -170,7 +202,7 @@ func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.J
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var result []*domain.Job
 	for rows.Next() {
@@ -184,12 +216,39 @@ func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.J
 	return result, rows.Err()
 }
 
+// GroupJobCounts counts the jobs of a group by status. A job
+// not yet due is stored as 'scheduled' but counts as pending,
+// as the other stores report it.
+func (s *Storage) GroupJobCounts(ctx context.Context, group string) (map[domain.JobStatus]int64, error) {
+	counts := map[domain.JobStatus]int64{}
+	if group == "" {
+		return counts, nil
+	}
+
+	rows, err := s.reads.QueryContext(ctx,
+		`SELECT status, COUNT(*) FROM ha_jobs WHERE group_name = ? AND group_name <> '' GROUP BY status`, group)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		counts[domain.ParseJobStatus(status)] += n
+	}
+	return counts, rows.Err()
+}
+
 func (s *Storage) ClaimJobs(ctx context.Context, queue domain.QueueName, workerID string, n int, ttl time.Duration) ([]storage.LeasedJob, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `SELECT `+jobColumns+` FROM ha_jobs
 		WHERE queue = ? AND status = 'pending' ORDER BY run_at, priority LIMIT ?`, queue, n)
@@ -201,12 +260,12 @@ func (s *Storage) ClaimJobs(ctx context.Context, queue domain.QueueName, workerI
 	for rows.Next() {
 		job, err := scanJob(rows)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		jobs = append(jobs, job)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	if len(jobs) == 0 {
 		return nil, nil
@@ -251,7 +310,7 @@ func (s *Storage) AckJobs(ctx context.Context, jobIDs []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for chunk := range slices.Chunk(jobIDs, maxParams-1) {
 		ids := anySlice(chunk)
@@ -288,7 +347,7 @@ func (s *Storage) InterruptRunningJobs(ctx context.Context, scheduleID string, d
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	// Back to the data they run with: nothing to run again.
 	if _, err := tx.ExecContext(ctx, `UPDATE ha_leases SET interrupted = 0, next_data = NULL
@@ -306,12 +365,13 @@ func (s *Storage) InterruptRunningJobs(ctx context.Context, scheduleID string, d
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
@@ -340,7 +400,7 @@ func (s *Storage) ReleaseJob(ctx context.Context, jobID string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if err := applyNextData(ctx, tx, jobID); err != nil {
 		return err
@@ -377,7 +437,7 @@ func (s *Storage) FailJob(ctx context.Context, job *domain.Job, failErr error) (
 		return storage.FailResult{}, err
 	}
 
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if nextRun, retry := job.Fail(time.Now()); retry {
 		// Retried with the data given while it ran, if any.
@@ -444,7 +504,7 @@ func (s *Storage) ReadyQueues(ctx context.Context) ([]domain.QueueName, error) {
 		return nil, err
 	}
 
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var queues []domain.QueueName
 	for rows.Next() {
@@ -476,7 +536,7 @@ func (s *Storage) RecoverOrphaned(ctx context.Context, before time.Time) (int, e
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `SELECT l.job_id FROM ha_leases l WHERE l.expires_at <= ?`, before.UnixMilli())
 	if err != nil {
@@ -487,13 +547,13 @@ func (s *Storage) RecoverOrphaned(ctx context.Context, before time.Time) (int, e
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return 0, err
 		}
 		ids = append(ids, id)
 	}
 
-	rows.Close()
+	_ = rows.Close()
 
 	for _, id := range ids {
 		if err := applyNextData(ctx, tx, id); err != nil {
@@ -529,7 +589,7 @@ func (s *Storage) PausedQueues(ctx context.Context) ([]domain.QueueName, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var result []domain.QueueName
 	for rows.Next() {
@@ -556,7 +616,7 @@ func (s *Storage) ListDLQ(ctx context.Context, queue domain.QueueName) ([]storag
 		return nil, err
 	}
 
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var result []storage.DeadLetter
 	for rows.Next() {
@@ -578,7 +638,7 @@ func (s *Storage) RequeueDLQ(ctx context.Context, jobID string) error {
 		return err
 	}
 
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var dl storage.DeadLetter
 	var failedAt int64

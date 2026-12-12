@@ -35,7 +35,7 @@ func TestProbe(t *testing.T) {
 			http.Error(w, "delivery failing: 2 schedules stalled", status[r.URL.Path])
 			return
 		}
-		w.Write([]byte("ok\n"))
+		_, _ = w.Write([]byte("ok\n"))
 	}))
 	defer srv.Close()
 	addr := strings.TrimPrefix(srv.URL, "http://")

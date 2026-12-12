@@ -24,6 +24,9 @@ func (t *txn) archive(cur *domain.JobSchedule, trace string) string {
 	old.Status = domain.ScheduleArchived
 	old.NextRunAt = nil
 	old.Version = 0
+	// A revision is history, not a member of the group (its
+	// recurrencegroup stays in the metadata, see GroupName).
+	old.Group = ""
 	t.archives = append(t.archives, old)
 	return old.ID
 }
@@ -59,13 +62,13 @@ func (t *txn) changeState(it item, st *keyState, trace string) Result {
 	switch action {
 	case contract.ActionPause:
 		if cur.Status != domain.ScheduleActive {
-			return Result{Outcome: Ack}
+			return Result{Outcome: Ack, Effect: EffectUnchanged}
 		}
 		next.Status = domain.SchedulePaused
 
 	case contract.ActionResume:
 		if cur.Status != domain.SchedulePaused {
-			return Result{Outcome: Ack}
+			return Result{Outcome: Ack, Effect: EffectUnchanged}
 		}
 		// Continue after now: occurrences due while paused are
 		// skipped, whatever the misfire policy.
@@ -75,7 +78,7 @@ func (t *txn) changeState(it item, st *keyState, trace string) Result {
 
 	case contract.ActionCancel:
 		if cur.Status == domain.ScheduleCancelled {
-			return Result{Outcome: Ack}
+			return Result{Outcome: Ack, Effect: EffectUnchanged}
 		}
 		next.Status = domain.ScheduleCancelled
 	}
@@ -84,6 +87,12 @@ func (t *txn) changeState(it item, st *keyState, trace string) Result {
 	next.Metadata[metaStateAction] = action
 	next.Metadata[metaStateTrace] = trace
 	next.Metadata[metaStateAt] = b.now().UTC().Format(time.RFC3339Nano)
+	if it.groupOp {
+		next.Metadata[metaStateBy] = stateByGroup
+	} else {
+		delete(next.Metadata, metaStateBy)
+	}
+
 	st.cur = next
 	return t.done(it, st, effect{name: action, trace: trace})
 }
@@ -95,7 +104,9 @@ func (b *Bridge) unknown(it item) Result {
 	action := it.def.Action
 	if !it.msg.Time.IsZero() && b.now().Sub(it.msg.Time) < unknownGrace {
 		b.log.Debug("schedule not found yet, redelivering", logger.Fields{"id": it.key, "action": action})
-		return Result{Outcome: Retry, Err: fmt.Errorf("%s %s: schedule not found yet", action, it.key)}
+		// The error wraps ErrUnknownSchedule: a synchronous
+		// caller (the HTTP gateway) reports it at once.
+		return Result{Outcome: Retry, Err: fmt.Errorf("%w %s (%s): not found yet", ErrUnknownSchedule, it.key, action)}
 	}
 
 	b.metrics.DefinitionsUnknown.Add(1)
@@ -122,6 +133,7 @@ func tombstone(it item, cur *domain.JobSchedule, trace, action string, now time.
 	if action == contract.ActionDelete {
 		meta[metaDeleted] = "true"
 	}
+
 	return &domain.JobSchedule{
 		ID:       it.key,
 		Name:     it.subject,
@@ -161,12 +173,13 @@ func TraceID(sch *domain.JobSchedule) string {
 
 // Lifecycle returns what the bridge recorded about the last
 // pause, resume, cancel or delete of a schedule (state_action,
-// state_trace_id, state_at) and, for an archived revision, what
+// state_trace_id, state_at, and state_by "group" when its group
+// made it) and, for an archived revision, what
 // replaced it (superseded_by, superseded_at). Absent fields are
 // left out.
 func Lifecycle(sch *domain.JobSchedule) map[string]string {
-	out := make(map[string]string, 5)
-	for _, k := range []string{metaStateAction, metaStateTrace, metaStateAt, metaSupersededBy, metaSupersededAt} {
+	out := make(map[string]string, 6)
+	for _, k := range []string{metaStateAction, metaStateTrace, metaStateAt, metaStateBy, metaSupersededBy, metaSupersededAt} {
 		if v, ok := sch.Metadata[k]; ok {
 			out[strings.TrimPrefix(k, "bridge.")] = v
 		}

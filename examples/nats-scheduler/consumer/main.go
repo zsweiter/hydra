@@ -29,7 +29,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer nc.Drain()
+	defer func() {
+		if err := nc.Drain(); err != nil {
+			log.Print(err)
+		}
+	}()
 
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -51,7 +55,11 @@ func main() {
 	}
 
 	cc, err := cons.Consume(func(m jetstream.Msg) {
-		defer m.Ack()
+		defer func() {
+			if err := m.Ack(); err != nil {
+				log.Print(err)
+			}
+		}()
 
 		attrs := map[string]string{}
 		for k, v := range m.Headers() {

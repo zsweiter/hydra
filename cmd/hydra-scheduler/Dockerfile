@@ -1,9 +1,12 @@
-# Build context: repository root. One image per store:
+# Build context: repository root. Two images per store:
 #   docker buildx build -f cmd/hydra-scheduler/Dockerfile \
 #     --build-arg STORE=redis --platform linux/amd64,linux/arm64 \
 #     -t hydra-scheduler:redis .
 # STORE is sqlite (default), redis (also Valkey and Dragonfly)
-# or postgres. See the Makefile targets (make help).
+# or postgres. HTTP=1 compiles in the HTTP gateway (the
+# <store>-http images): with GATEWAY_ADDR set, definitions come
+# over HTTP instead of from the broker. See the Makefile targets
+# (make help).
 
 # xx cross-compiles for the target platform from the build
 # platform, so arm64 builds natively fast on amd64 (and vice
@@ -25,6 +28,7 @@ WORKDIR /src
 COPY . .
 
 ARG VERSION=dev
+ARG HTTP=0
 # Extra build tags, e.g. pprof for the profiler (left out of
 # release images).
 ARG EXTRA_TAGS=""
@@ -39,6 +43,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -e; \
     tags="timetzdata netgo osusergo hydra_scheduler $STORE $EXTRA_TAGS"; \
+    name="hydra-scheduler-$STORE"; \
+    case "$HTTP" in \
+      0) ;; \
+      1) tags="$tags http"; name="$name-http" ;; \
+      *) echo "HTTP must be 0 or 1, got '$HTTP'"; exit 1 ;; \
+    esac; \
     ldflags="-s -w -X main.version=${VERSION}"; \
     case "$STORE" in \
       sqlite) export CGO_ENABLED=1; tags="$tags sqlite_omit_load_extension"; \
@@ -47,29 +57,29 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       *) echo "unknown STORE '$STORE' (sqlite, redis, postgres)"; exit 1 ;; \
     esac; \
     xx-go build -trimpath -tags "$tags" -ldflags "$ldflags" \
-      -o /out/hydra-scheduler-$STORE ./cmd/hydra-scheduler; \
-    xx-verify --static /out/hydra-scheduler-$STORE; \
-    ln /out/hydra-scheduler-$STORE /out/hydra-scheduler
+      -o /out/$name ./cmd/hydra-scheduler; \
+    xx-verify --static /out/$name; \
+    ln /out/$name /out/hydra-scheduler
 
 # Working directory for the SQLite store (the default
 # STORE sqlite:hydra.db lands in /data), owned by the
 # unprivileged runtime user.
 RUN mkdir -p /out/data && chown 65532:65532 /out/data
 
-# Only the binary, named after its store, for `docker buildx
-# build --target binary --output type=local,dest=...` (make
-# scheduler-binaries).
+# Only the binary, named after its store (and -http), for
+# `docker buildx build --target binary --output
+# type=local,dest=...` (make scheduler-binaries).
 FROM scratch AS binary
-ARG STORE=sqlite
-COPY --from=build /out/hydra-scheduler-${STORE} /
+COPY --from=build /out/hydra-scheduler-* /
 
 FROM scratch
 
 ARG STORE=sqlite
 ARG VERSION=dev
+ARG HTTP=0
 
-LABEL org.opencontainers.image.title="hydra-scheduler (${STORE})" \
-      org.opencontainers.image.description="Recurring event scheduler for NATS JetStream, ${STORE} store" \
+LABEL org.opencontainers.image.title="hydra-scheduler (${STORE}, http=${HTTP})" \
+      org.opencontainers.image.description="Recurring event scheduler for NATS JetStream, ${STORE} store; with http=1, definitions can come over HTTP (GATEWAY_ADDR) instead" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/zsweiter/hydra" \
       org.opencontainers.image.licenses="MIT"

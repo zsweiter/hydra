@@ -43,7 +43,14 @@ const (
 	metaDeleted      = "bridge.deleted"
 	metaDataAction   = "bridge.data_action"
 	metaRestored     = "bridge.restored"
+	metaGroup        = "bridge.group"    // recurrencegroup, as the producer named it
+	metaStateBy      = "bridge.state_by" // stateByGroup: the last state change was the group's
 )
+
+// stateByGroup marks a schedule whose state its group changed,
+// so a resume of the group resumes it and leaves alone the
+// members paused one by one.
+const stateByGroup = "group"
 
 // Outcome tells an adapter what to do with a message.
 type Outcome int
@@ -65,6 +72,66 @@ const (
 type Result struct {
 	Outcome Outcome
 	Err     error
+
+	// Effect is what an acknowledged message did, once saved.
+	// A broker adapter only acknowledges; a synchronous one (an
+	// HTTP gateway) reports it.
+	Effect Effect
+
+	// Revision is the schedule's revision after EffectRegistered
+	// or EffectDataChanged.
+	Revision int
+
+	// Changed is how many schedules EffectGroupChanged changed.
+	Changed int
+}
+
+// Effect is what an acknowledged message did.
+type Effect string
+
+const (
+	// EffectIgnored: not a definition (no recurrence).
+	EffectIgnored Effect = "ignored"
+
+	// EffectRegistered: a create or replace saved a new
+	// revision (Result.Revision; 1 for a new schedule).
+	EffectRegistered Effect = "registered"
+
+	// EffectUnchanged: the change was already applied: the same
+	// definition or data again, a pause of a schedule not
+	// active, a resume of one not paused, a cancel of one
+	// cancelled.
+	EffectUnchanged Effect = "unchanged"
+
+	// EffectStale: a newer change of the schedule was saved
+	// first (a greater Message.Version); this one lost.
+	EffectStale Effect = "stale"
+
+	EffectPaused    Effect = "paused"
+	EffectResumed   Effect = "resumed"
+	EffectCancelled Effect = "cancelled"
+	EffectDeleted   Effect = "deleted"
+
+	// EffectDataChanged: a put, patch or rollback saved a new
+	// revision with other data.
+	EffectDataChanged Effect = "data_changed"
+
+	// EffectGroupChanged: a change of a whole group applied to
+	// Result.Changed members.
+	EffectGroupChanged Effect = "group_changed"
+)
+
+// effects maps an effect's name to the Effect it reports.
+var effects = map[string]Effect{
+	"registered":            EffectRegistered,
+	"duplicate":             EffectUnchanged,
+	contract.ActionPause:    EffectPaused,
+	contract.ActionResume:   EffectResumed,
+	contract.ActionCancel:   EffectCancelled,
+	contract.ActionDelete:   EffectDeleted,
+	contract.ActionPut:      EffectDataChanged,
+	contract.ActionPatch:    EffectDataChanged,
+	contract.ActionRollback: EffectDataChanged,
 }
 
 // ErrConflict reports a create for a recurrenceid in use by a
@@ -103,42 +170,65 @@ func hasRecurrence(attrs map[string]string) bool {
 //
 // Messages without recurrence attributes are acknowledged and
 // ignored.
+//
+// A change of a whole group applies on its own, in the batch's
+// order: the changes before it are saved first, and those after
+// it see its effect.
 func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	results := make([]Result, len(msgs))
 
-	t := &txn{ctx: ctx, bridge: b, states: map[string]*keyState{}}
-	var keys []string
+	var items []item
 	for i, msg := range msgs {
 		it, res, ok := b.read(i, msg)
 		if !ok {
 			results[i] = res
 			continue
 		}
+		if it.groupOp {
+			b.handleItems(ctx, items, results)
+			items = nil
+			results[i] = b.handleGroup(ctx, it)
+			continue
+		}
+		items = append(items, it)
+	}
+	b.handleItems(ctx, items, results)
+	return results
+}
+
+// handleItems applies the changes of single schedules, loading
+// and saving every schedule they change at once, and sets their
+// results.
+func (b *Bridge) handleItems(ctx context.Context, items []item, results []Result) {
+	if len(items) == 0 {
+		return
+	}
+
+	t := &txn{ctx: ctx, bridge: b, states: map[string]*keyState{}, items: items}
+	var keys []string
+	for _, it := range items {
 		if _, ok := t.states[it.key]; !ok {
 			t.states[it.key] = &keyState{}
 			keys = append(keys, it.key)
 		}
-		t.items = append(t.items, it)
-	}
-	if len(t.items) == 0 {
-		return results
 	}
 
-	retryAll := func(err error) []Result {
+	retryAll := func(err error) {
 		b.metrics.StoreErrors.Add(1)
 		b.log.Error(err, logger.Fields{"messages": len(t.items)})
 		for _, it := range t.items {
 			results[it.index] = Result{Outcome: Retry, Err: err}
 		}
-		return results
 	}
 	if b.reg == nil {
-		return retryAll(errors.New("bridge: no registry"))
+		retryAll(errors.New("bridge: no registry"))
+		return
 	}
 
 	loaded, err := b.reg.Load(ctx, keys)
 	if err != nil {
-		return retryAll(fmt.Errorf("load schedules: %w", err))
+		retryAll(fmt.Errorf("load schedules: %w", err))
+		return
 	}
 	for _, sch := range loaded {
 		if st := t.states[sch.ID]; st != nil {
@@ -154,7 +244,8 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	if len(writes) > 0 {
 		errs, err := b.reg.Save(ctx, writes)
 		if err != nil {
-			return retryAll(fmt.Errorf("save schedules: %w", err))
+			retryAll(fmt.Errorf("save schedules: %w", err))
+			return
 		}
 		for w, err := range errs {
 			if !errors.Is(err, storage.ErrStaleVersion) {
@@ -165,6 +256,7 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 			// processed in order.
 			for _, i := range owners[w] {
 				delete(t.effects, i)
+				results[i].Effect = EffectStale
 				b.metrics.DefinitionsStale.Add(1)
 			}
 		}
@@ -173,7 +265,7 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 	if len(t.deletes) > 0 {
 		// The tombstone is saved; leftover revisions would only
 		// wait for the history purge.
-		if err := b.reg.Delete(ctx, t.deletes); err != nil {
+		if err := b.reg.Remove(ctx, t.deletes); err != nil {
 			b.metrics.StoreErrors.Add(1)
 			b.log.Error(fmt.Errorf("delete revisions: %w", err), logger.Fields{"schedules": len(t.deletes)})
 		}
@@ -181,10 +273,10 @@ func (b *Bridge) Handle(ctx context.Context, msgs []Message) []Result {
 
 	for _, it := range t.items {
 		if e, ok := t.effects[it.index]; ok {
+			results[it.index].Effect, results[it.index].Revision = effects[e.name], e.revision
 			b.count(e, it)
 		}
 	}
-	return results
 }
 
 // read parses one inbound message into an item. It reports
@@ -203,7 +295,7 @@ func (b *Bridge) read(i int, msg Message) (it item, res Result, ok bool) {
 	if !hasRecurrence(attrs) {
 		b.metrics.MessagesIgnored.Add(1)
 		b.log.Debug("ignoring message without recurrence", logger.Fields{"subject": msg.Subject, "id": msg.ID})
-		return it, Result{Outcome: Ack}, false
+		return it, Result{Outcome: Ack, Effect: EffectIgnored}, false
 	}
 
 	subject, found := b.Subject(msg.Subject)
@@ -243,6 +335,9 @@ func (b *Bridge) read(i int, msg Message) (it item, res Result, ok bool) {
 	}
 	if err != nil {
 		return it, b.discard(msg, err), false
+	}
+	if def.ChangesGroup() {
+		return item{index: i, msg: msg, subject: subject, def: def, attrs: attrs, key: GroupKey(subject, def.Group), groupOp: true}, Result{}, true
 	}
 	return item{index: i, msg: msg, subject: subject, def: def, attrs: attrs, key: ScheduleKey(subject, def.ID)}, Result{}, true
 }
@@ -412,7 +507,11 @@ type item struct {
 	subject string // msg.Subject without the prefix
 	def     *contract.Definition
 	attrs   map[string]string
-	key     string
+	key     string // the schedule's ID, or the group's key for a change of a group
+
+	// groupOp marks a change of a whole group, or, applied to
+	// one schedule, that change applied to a member.
+	groupOp bool
 }
 
 // keyState is a schedule as the batch changes it: orig as
@@ -488,7 +587,7 @@ func (t *txn) apply(it item) Result {
 	if cur != nil && it.msg.Version > 0 && cur.Version >= it.msg.Version {
 		b.metrics.DefinitionsStale.Add(1)
 		b.log.Debug("ignoring stale definition", logger.Fields{"id": it.key, "version": it.msg.Version})
-		return Result{Outcome: Ack}
+		return Result{Outcome: Ack, Effect: EffectStale}
 	}
 
 	trace := traceID(it.attrs)
@@ -512,7 +611,7 @@ func (t *txn) apply(it item) Result {
 			return t.done(it, st, effect{name: "duplicate", trace: trace})
 		}
 		b.metrics.DefinitionsDuplicate.Add(1)
-		return Result{Outcome: Ack}
+		return Result{Outcome: Ack, Effect: EffectUnchanged}
 	}
 
 	sch, err := b.build(it, trace, fp)

@@ -79,10 +79,13 @@ func TestMaxCPULoadDirect(t *testing.T) {
 						case <-done:
 							return
 						default:
-							q.Submit(ctx, "limit", Job{
+							if err := q.Submit(ctx, "limit", Job{
 								Name: fmt.Sprintf("limit-%d-%d", id, submitted.Add(1)),
 								Data: buf,
-							})
+							}); err != nil {
+								t.Error(err)
+								return
+							}
 						}
 					}
 				}(g)
@@ -96,7 +99,9 @@ func TestMaxCPULoadDirect(t *testing.T) {
 			// Drain remaining
 			time.Sleep(500 * time.Millisecond)
 			stats, _ := q.Stats(ctx)
-			q.Stop(ctx)
+			if err := q.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
 
 			procTotal := processed.Load()
 			subTotal := submitted.Load()
@@ -167,7 +172,9 @@ func TestMaxCPULoadSchedules(t *testing.T) {
 					sch := NewJobSchedule(fmt.Sprintf("limit-sched-%d", i), "limit", []byte("limit"),
 						IntervalRule(interval),
 					)
-					q.UpsertSchedule(ctx, "sched-limit", sch)
+					if err := q.UpsertSchedule(ctx, "sched-limit", sch); err != nil {
+						t.Fatal(err)
+					}
 				}
 
 				time.Sleep(testDuration)
@@ -175,10 +182,13 @@ func TestMaxCPULoadSchedules(t *testing.T) {
 
 				// Cleanup
 				for i := range n {
-					q.RemoveSchedule(ctx, "sched-limit", fmt.Sprintf("limit-sched-%d", i))
+					if err := q.CancelSchedule(ctx, "sched-limit", fmt.Sprintf("limit-sched-%d", i)); err != nil {
+						t.Fatal(err)
+					}
 				}
+
 				stats, _ := q.Stats(ctx)
-				q.Stop(ctx)
+				stopQueue(t, ctx, q)
 
 				jobsSec := float64(procTotal) / testDuration.Seconds()
 				expectedMax := float64(n) / interval.Seconds()
@@ -224,20 +234,25 @@ func TestBottleneck(t *testing.T) {
 			BatchSize:  0,
 			LeaseTTL:   time.Minute,
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// 100k submits take ~4s under -race; the queue must outlive them.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		q.Start(ctx)
+		if err := q.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 
 		start := time.Now()
 		n := 100000
 		for i := range n {
-			q.Submit(ctx, "bottleneck", Job{
+			if err := q.Submit(ctx, "bottleneck", Job{
 				Name: fmt.Sprintf("bn-%d", i),
 				Data: []byte("data"),
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		elapsed := time.Since(start)
-		q.Stop(ctx)
+		stopQueue(t, ctx, q)
 
 		rate := float64(n) / elapsed.Seconds()
 		t.Logf("  Submit only: %.0f ops/sec (%.0f ns/op)", rate, float64(elapsed.Nanoseconds())/float64(n))
@@ -250,20 +265,25 @@ func TestBottleneck(t *testing.T) {
 			BatchSize:  0,
 			LeaseTTL:   time.Minute,
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// 100k submits take ~4s under -race; the queue must outlive them.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		q.Start(ctx)
+		if err := q.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 
 		start := time.Now()
 		n := 100000
 		for i := range n {
-			q.Submit(ctx, "bottleneck", Job{
+			if err := q.Submit(ctx, "bottleneck", Job{
 				Name: fmt.Sprintf("bn-%d", i),
 				Data: []byte("data"),
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		elapsed := time.Since(start)
-		q.Stop(ctx)
+		stopQueue(t, ctx, q)
 
 		rate := float64(n) / elapsed.Seconds()
 		t.Logf("  Submit→Storage: %.0f ops/sec (%.0f ns/op)", rate, float64(elapsed.Nanoseconds())/float64(n))
@@ -284,21 +304,25 @@ func TestBottleneck(t *testing.T) {
 			processed.Add(1)
 			return nil
 		})
-		q.Start(ctx)
+		if err := q.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
 
 		start := time.Now()
 		n := 50000
 		for i := range n {
-			q.Submit(ctx, "bottleneck", Job{
+			if err := q.Submit(ctx, "bottleneck", Job{
 				Name: fmt.Sprintf("bn-%d", i),
 				Data: []byte("data"),
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		for processed.Load() < int64(n) {
 			time.Sleep(time.Millisecond)
 		}
 		elapsed := time.Since(start)
-		q.Stop(ctx)
+		stopQueue(t, ctx, q)
 
 		rate := float64(n) / elapsed.Seconds()
 		t.Logf("  Full pipe:   %.0f jobs/sec", rate)
@@ -342,16 +366,20 @@ func TestMaxSchedulesThroughput(t *testing.T) {
 				sch := NewJobSchedule(fmt.Sprintf("max-sched-%d", i), "max", []byte("max"),
 					IntervalRule(interval),
 				)
-				q.UpsertSchedule(ctx, "max-sched", sch)
+				if err := q.UpsertSchedule(ctx, "max-sched", sch); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			time.Sleep(3 * time.Second)
 			procTotal := processed.Load()
 
 			for i := range n {
-				q.RemoveSchedule(ctx, "max-sched", fmt.Sprintf("max-sched-%d", i))
+				if err := q.CancelSchedule(ctx, "max-sched", fmt.Sprintf("max-sched-%d", i)); err != nil {
+					t.Fatal(err)
+				}
 			}
-			q.Stop(ctx)
+			stopQueue(t, ctx, q)
 
 			jobsSec := float64(procTotal) / 3.0
 			efficiency := jobsSec / expectedMax * 100

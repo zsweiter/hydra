@@ -25,6 +25,7 @@ func (it item) target() string {
 	if it.def.Target != "" {
 		return it.def.Target
 	}
+
 	return it.subject
 }
 
@@ -142,6 +143,11 @@ func (b *Bridge) build(it item, trace, fp string) (*domain.JobSchedule, error) {
 		metaJitter:      jitter.String(),
 		metaTrace:       trace,
 		metaFingerprint: fp,
+	}
+
+	if d.Group != "" {
+		sch.Group = GroupKey(it.subject, d.Group)
+		sch.Metadata[metaGroup] = d.Group
 	}
 
 	sch.MisfirePolicy = misfire(d.Misfire)

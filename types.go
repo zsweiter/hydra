@@ -64,7 +64,8 @@ type (
 	// ScheduleQuery selects schedules for ListSchedules.
 	ScheduleQuery = storage.ScheduleQuery
 
-	// JobQuery selects the jobs of a schedule for ListJobs.
+	// JobQuery selects the jobs of a schedule or a group for
+	// ListJobs.
 	JobQuery = storage.JobQuery
 
 	// DeadLetter is a job that exhausted its retries.

@@ -28,7 +28,7 @@ func (s *Storage) exec(ctx context.Context, relaxed bool, sql string, args ...an
 	}
 
 	br := s.pool.SendBatch(ctx, relaxedBatch(sql, args...))
-	defer br.Close()
+	defer func() { _ = br.Close() }()
 
 	var tag pgconn.CommandTag
 	for i := range 4 {
@@ -59,7 +59,7 @@ func (s *Storage) query(ctx context.Context, relaxed bool, scan func(pgx.Rows) e
 	}
 
 	br := s.pool.SendBatch(ctx, relaxedBatch(sql, args...))
-	defer br.Close()
+	defer func() { _ = br.Close() }()
 
 	for range 2 {
 		if _, err := br.Exec(); err != nil {

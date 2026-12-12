@@ -92,7 +92,7 @@ export const State = Object.freeze({
 	ACTIVE: "active",
 	PAUSED: "paused",
 	CANCELLED: "cancelled",
-	DELETED: "deleted",
+	REMOVED: "removed",
 } as const);
 export type State = (typeof State)[keyof typeof State];
 
@@ -172,6 +172,13 @@ export interface JobSchedule {
 
 	/** Limits the occurrences; 0 is unlimited. */
 	maxJobs?: number;
+
+	/** Puts the schedule in a group of its queue:
+	 * updateGroupState pauses, resumes, cancels or deletes the
+	 * whole group at once, and consumers see it as hydragroup on
+	 * every occurrence. At most 255 bytes, without whitespace,
+	 * control characters or '|'. */
+	group?: string;
 }
 
 /** Changes the data of a schedule, and nothing else: its rule,
@@ -235,9 +242,15 @@ export interface Client {
 	/** Sets where a schedule is: ACTIVE fires it again (a
 	 * paused one resumes from the next occurrence after now),
 	 * PAUSED stops it, CANCELLED stops it for good keeping the
-	 * record as history, and DELETED removes the record for
+	 * record as history, and REMOVED removes the record for
 	 * good. */
 	updateScheduleState(queue: string, scheduleID: string, state: State): Promise<void>;
+
+	/** Sets where every schedule of a group of queue is, as
+	 * updateScheduleState does one: the schedules in the group
+	 * when the scheduler processes it. ACTIVE resumes only the
+	 * schedules the group paused, not those paused one by one. */
+	updateGroupState(queue: string, group: string, state: State): Promise<void>;
 
 	/** Drains the connection. */
 	close(): Promise<void>;
@@ -265,6 +278,26 @@ function validQueue(prefix: string, queue: string): void {
 	}
 	if (queue.split(".").some((token) => token === "")) {
 		throw new Error(`the queue ${queue} must not contain empty tokens`);
+	}
+}
+
+function stateAction(state: State): string {
+	const action = {
+		[State.ACTIVE]: "resume",
+		[State.PAUSED]: "pause",
+		[State.CANCELLED]: "cancel",
+		[State.REMOVED]: "delete",
+	}[state];
+	if (!action) throw new Error(`unknown state ${state}`);
+	return action;
+}
+
+/** Checks a group as the scheduler does. */
+function validGroup(group: string): void {
+	if (!group) throw new Error("the group is required");
+	if (new TextEncoder().encode(group).length > 255) throw new Error("the group is longer than 255 bytes");
+	if (/[\s\p{Cc}|]/u.test(group)) {
+		throw new Error(`the group ${JSON.stringify(group)} must not contain whitespace, control characters or '|'`);
 	}
 }
 
@@ -365,6 +398,10 @@ export function createClient(cfg: Config = {}, publish: Publish): Client {
 			// The policy is stated: the zero value is SKIP, and the
 			// wire's default is RUN_ONCE.
 			headers["ce-recurrencemisfire"] = misfire;
+			if (schedule.group) {
+				validGroup(schedule.group);
+				headers["ce-recurrencegroup"] = schedule.group;
+			}
 
 			await publish(prefix + queue, id, contentType, headers, schedule.data);
 		},
@@ -429,13 +466,7 @@ export function createClient(cfg: Config = {}, publish: Publish): Client {
 		async updateScheduleState(queue, scheduleID, state) {
 			check(queue);
 			validID(scheduleID);
-			const action = {
-				[State.ACTIVE]: "resume",
-				[State.PAUSED]: "pause",
-				[State.CANCELLED]: "cancel",
-				[State.DELETED]: "delete",
-			}[state];
-			if (!action) throw new Error(`unknown state ${state}`);
+			const action = stateAction(state);
 
 			const id = newEventID();
 			const headers: Record<string, string> = {
@@ -444,6 +475,24 @@ export function createClient(cfg: Config = {}, publish: Publish): Client {
 				"ce-source": source,
 				"ce-type": queue,
 				"ce-recurrenceid": scheduleID,
+				"ce-recurrenceaction": action,
+			};
+			await publish(prefix + queue, id, "", headers, undefined);
+		},
+
+		// A change of a whole group: the group and no id.
+		async updateGroupState(queue, group, state) {
+			check(queue);
+			validGroup(group);
+			const action = stateAction(state);
+
+			const id = newEventID();
+			const headers: Record<string, string> = {
+				"ce-specversion": "1.0",
+				"ce-id": id,
+				"ce-source": source,
+				"ce-type": queue,
+				"ce-recurrencegroup": group,
 				"ce-recurrenceaction": action,
 			};
 			await publish(prefix + queue, id, "", headers, undefined);
@@ -492,6 +541,8 @@ export interface Occurrence {
 	at: Date;
 	revision: number;
 	trace?: string;
+	/** The schedule's group, if any. */
+	group?: string;
 }
 
 /** Reads an occurrence's hydra attributes; null for any other
@@ -503,5 +554,6 @@ export function parseOccurrence(attrs: Record<string, string>): Occurrence | nul
 		at: new Date(attrs.hydraoccurrence),
 		revision: Number(attrs.hydrarevision ?? 1),
 		trace: attrs.hydratrace,
+		group: attrs.hydragroup,
 	};
 }

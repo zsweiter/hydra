@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // SpecVersion is the CloudEvents version of the contract.
@@ -105,6 +107,7 @@ const (
 	AttrMisfire  = "recurrencemisfire"  // skip, run_once (default), catch_up
 	AttrPriority = "recurrencepriority" // integer, lower first
 	AttrTarget   = "recurrencetarget"   // subject or topic of the occurrences, default the definition's
+	AttrGroup    = "recurrencegroup"    // group of the schedule; without recurrenceid, the group a state change applies to
 
 	// AttrRevisionTo is the revision whose data a rollback
 	// restores; default the one before the current.
@@ -132,7 +135,7 @@ func DefinitionSubject(subject string) string {
 var recurrenceAttrs = map[string]bool{
 	AttrAction: true, AttrRecID: true, AttrRecType: true, AttrRule: true, AttrOffset: true,
 	AttrJitter: true, AttrStart: true, AttrEnd: true, AttrCount: true, AttrTimezone: true,
-	AttrMisfire: true, AttrPriority: true, AttrTarget: true, AttrRevisionTo: true,
+	AttrMisfire: true, AttrPriority: true, AttrTarget: true, AttrRevisionTo: true, AttrGroup: true,
 }
 
 // Hydra extension attributes, set by the scheduler on
@@ -142,6 +145,7 @@ const (
 	AttrOccurrence = "hydraoccurrence" // nominal time, RFC 3339, without offset or jitter
 	AttrRevision   = "hydrarevision"   // revision of the definition that produced it
 	AttrTrace      = "hydratrace"      // trace id of the change that made that revision
+	AttrGroupOf    = "hydragroup"      // recurrencegroup of the definition, when it has one
 )
 
 // Actions of AttrAction.
@@ -239,7 +243,12 @@ func (e Event) Attributes() map[string]string {
 // state (pause, resume, cancel, delete), carried by an event.
 type Definition struct {
 	Action string // default ActionCreate
-	ID     string // required
+	ID     string // required, but for a change of a whole group
+
+	// Group puts a created or replaced schedule in a group.
+	// Without ID, a pause, resume, cancel or delete applies to
+	// every schedule of the group (see ChangesGroup).
+	Group string
 
 	// For create and replace.
 	Type     string
@@ -270,6 +279,13 @@ func (d *Definition) ChangesState() bool {
 	return false
 }
 
+// ChangesGroup reports whether the definition changes the state
+// of every schedule of a group: a pause, resume, cancel or
+// delete with a group and no id.
+func (d *Definition) ChangesGroup() bool {
+	return d.ID == "" && d.Group != "" && d.ChangesState()
+}
+
 // ChangesData reports whether the definition only changes the
 // data of an existing schedule.
 func (d *Definition) ChangesData() bool {
@@ -291,10 +307,17 @@ func (d Definition) Attributes() (map[string]string, error) {
 		return nil, err
 	}
 
-	attrs := map[string]string{AttrRecID: d.ID}
+	attrs := map[string]string{}
 	if d.Action != ActionCreate {
 		attrs[AttrAction] = d.Action
 	}
+
+	if d.ChangesGroup() {
+		attrs[AttrGroup] = d.Group
+		return attrs, nil
+	}
+
+	attrs[AttrRecID] = d.ID
 	if d.ChangesState() {
 		return attrs, nil
 	}
@@ -315,6 +338,7 @@ func (d Definition) Attributes() (map[string]string, error) {
 	set(AttrTimezone, d.Timezone)
 	set(AttrMisfire, d.Misfire)
 	set(AttrTarget, d.Target)
+	set(AttrGroup, d.Group)
 	if d.Offset != 0 {
 		attrs[AttrOffset] = FormatDuration(d.Offset)
 	}
@@ -344,7 +368,17 @@ func (d *Definition) validate() error {
 	default:
 		return NewAttrError(AttrAction, fmt.Errorf("%w: unknown %s %q", ErrInvalid, AttrAction, d.Action))
 	}
+	if err := checkGroup(d.Group); err != nil {
+		return err
+	}
+	if d.ChangesGroup() {
+		return nil
+	}
 	if strings.TrimSpace(d.ID) == "" {
+		if d.Group != "" {
+			return NewAttrError(AttrRecID, fmt.Errorf("%w: %s is required; only %s=%s, %s, %s or %s apply to a whole %s",
+				ErrInvalid, AttrRecID, AttrAction, ActionPause, ActionResume, ActionCancel, ActionDelete, AttrGroup))
+		}
 		return NewAttrError(AttrRecID, fmt.Errorf("%w: %s is required", ErrInvalid, AttrRecID))
 	}
 	// "#" separates a schedule from its archived revisions.
@@ -362,6 +396,13 @@ func (d *Definition) validate() error {
 	}
 	if d.Revision < 0 {
 		return NewAttrError(AttrRevisionTo, fmt.Errorf("%w: %s must be positive", ErrInvalid, AttrRevisionTo))
+	}
+	if d.Group != "" && (d.ChangesState() || d.ChangesData()) {
+		// Membership changes with the definition (replace); here
+		// it would be silently ignored, or read as the whole
+		// group when the id is a mistake.
+		return NewAttrError(AttrGroup, fmt.Errorf("%w: %s with %s changes one schedule; send %s without %s to change the whole group",
+			ErrInvalid, AttrAction+"="+d.Action, AttrRecID, AttrGroup, AttrRecID))
 	}
 	if d.ChangesData() {
 		// Only the data: a rule here would be silently ignored.
@@ -454,6 +495,7 @@ func ParseDefinition(attrs map[string]string) (*Definition, error) {
 		Timezone: strings.TrimSpace(attrs[AttrTimezone]),
 		Misfire:  strings.ToLower(strings.TrimSpace(attrs[AttrMisfire])),
 		Target:   strings.TrimSpace(attrs[AttrTarget]),
+		Group:    attrs[AttrGroup],
 	}
 	// The key trims the id, so an id with surrounding
 	// whitespace would collide with its trimmed spelling and
@@ -535,6 +577,7 @@ type Occurrence struct {
 	At       time.Time // nominal time, without offset or jitter
 	Revision int
 	Trace    string
+	Group    string // recurrencegroup of the definition, if any
 }
 
 // ParseOccurrence reads the hydra attributes of an occurrence.
@@ -546,6 +589,7 @@ func ParseOccurrence(attrs map[string]string) (o Occurrence, ok bool, err error)
 	}
 	o.Schedule = attrs[AttrSchedule]
 	o.Trace = attrs[AttrTrace]
+	o.Group = attrs[AttrGroupOf]
 	if o.At, err = time.Parse(time.RFC3339Nano, attrs[AttrOccurrence]); err != nil {
 		return o, true, fmt.Errorf("%s: %w", AttrOccurrence, err)
 	}
@@ -557,4 +601,39 @@ func ParseOccurrence(attrs map[string]string) (o Occurrence, ok bool, err error)
 	}
 
 	return o, true, nil
+}
+
+// MaxGroupLen is the longest recurrencegroup, in bytes.
+const MaxGroupLen = 255
+
+// checkGroup checks a recurrencegroup: at most MaxGroupLen bytes
+// of UTF-8, without whitespace, control characters or '|',
+// which joins subject and group into the group's key, as it
+// does for ids.
+func checkGroup(group string) error {
+	if group == "" {
+		return nil
+	}
+
+	bad := func(why string) error {
+		return NewAttrError(AttrGroup, fmt.Errorf("%w: %s %s", ErrInvalid, AttrGroup, why))
+	}
+
+	if len(group) > MaxGroupLen {
+		return bad(fmt.Sprintf("is longer than %d bytes", MaxGroupLen))
+	}
+	if !utf8.ValidString(group) {
+		return bad("is not valid UTF-8")
+	}
+
+	for _, r := range group {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return bad("must not have whitespace or control characters")
+		}
+		if r == '|' {
+			return bad("must not contain '|'")
+		}
+	}
+
+	return nil
 }

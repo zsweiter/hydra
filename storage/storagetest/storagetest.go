@@ -54,7 +54,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 	t.Run("LoadDueSchedulesMerged", func(t *testing.T) { testLoadDueMerged(t, newStore(t)) })
 	t.Run("LoadSchedules", func(t *testing.T) { testLoadSchedules(t, newStore(t)) })
 	t.Run("LoadSchedulesLight", func(t *testing.T) { testLoadSchedulesLight(t, newStore(t)) })
-	t.Run("DeleteSchedules", func(t *testing.T) { testDeleteSchedules(t, newStore(t)) })
+	t.Run("RemoveSchedules", func(t *testing.T) { testRemoveSchedules(t, newStore(t)) })
 	t.Run("SaveSchedules", func(t *testing.T) { testSaveSchedules(t, newStore(t)) })
 	t.Run("ClaimOccurrences", func(t *testing.T) { testClaimOccurrences(t, newStore(t)) })
 	t.Run("ClaimOccurrencesConcurrent", func(t *testing.T) { testClaimConcurrent(t, newStore(t)) })
@@ -62,10 +62,14 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 	t.Run("PurgeHistory", func(t *testing.T) { testPurgeHistory(t, newStore(t)) })
 	t.Run("ArchivedIsHistory", func(t *testing.T) { testArchived(t, newStore(t)) })
 	t.Run("Heartbeat", func(t *testing.T) { testHeartbeat(t, newStore(t)) })
+	t.Run("RemoveJob", func(t *testing.T) { testRemoveJob(t, newStore(t)) })
 	if o.deadLetters {
 		t.Run("DeadLetterPayload", func(t *testing.T) { testDeadLetterPayload(t, newStore(t)) })
 		t.Run("DeadLetterAgain", func(t *testing.T) { testDeadLetterAgain(t, newStore(t)) })
 	}
+	t.Run("GroupSchedules", func(t *testing.T) { testGroupSchedules(t, newStore(t)) })
+	t.Run("GroupPurge", func(t *testing.T) { testGroupPurge(t, newStore(t)) })
+	t.Run("GroupJobs", func(t *testing.T) { testGroupJobs(t, newStore(t), o.deadLetters) })
 	t.Run("UpdatePendingJobData", func(t *testing.T) { testUpdatePendingJobData(t, newStore(t)) })
 	t.Run("InterruptRunningJobs", func(t *testing.T) { testInterrupt(t, newStore(t)) })
 	t.Run("InterruptedLeaseEnds", func(t *testing.T) { testInterruptedLeaseEnds(t, newStore(t)) })
@@ -252,6 +256,10 @@ func testLoadSchedules(t *testing.T, s storage.Storage) {
 
 	if got, err := s.LoadSchedules(ctx, nil); err != nil || len(got) != 0 {
 		t.Fatalf("empty load = %v, %v", got, err)
+	}
+
+	if _, err := s.LoadSchedule(ctx, "missing"); !errors.Is(err, storage.ErrScheduleNotFound) {
+		t.Fatalf("LoadSchedule of a missing schedule = %v, want ErrScheduleNotFound", err)
 	}
 }
 
@@ -709,10 +717,10 @@ func testLoadSchedulesLight(t *testing.T, s storage.Storage) {
 	}
 }
 
-func testDeleteSchedules(t *testing.T, s storage.Storage) {
-	bd, ok := s.(storage.ScheduleBatchDeleter)
+func testRemoveSchedules(t *testing.T, s storage.Storage) {
+	bd, ok := s.(storage.ScheduleBatchRemover)
 	if !ok {
-		t.Skip("no storage.ScheduleBatchDeleter")
+		t.Skip("no storage.ScheduleBatchRemover")
 	}
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Millisecond)
@@ -721,10 +729,10 @@ func testDeleteSchedules(t *testing.T, s storage.Storage) {
 	save(t, s, "c", nil, domain.ScheduleCancelled)
 	save(t, s, "d", nil, domain.SchedulePaused)
 
-	if err := bd.DeleteSchedules(ctx, []string{"a", "missing", "c", "d"}); err != nil {
+	if err := bd.RemoveSchedules(ctx, []string{"a", "missing", "c", "d"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := bd.DeleteSchedules(ctx, nil); err != nil {
+	if err := bd.RemoveSchedules(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1019,5 +1027,42 @@ func testInterruptedLeaseEnds(t *testing.T, s storage.Storage) {
 		if d, _ := jobData(t, s, "sch", id); d != "new" {
 			t.Errorf("%s completed with %q, want the new data it ran with", id, d)
 		}
+	}
+}
+
+// RemoveJob deletes a pending or scheduled job of its own queue
+// only, and tells a job not found from one that cannot go.
+func testRemoveJob(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	now := time.Now()
+	for _, j := range []*domain.Job{
+		{ID: "ready", Queue: "q", RunAt: now, MaxAttempts: 3},
+		{ID: "later", Queue: "q", RunAt: now.Add(time.Hour), MaxAttempts: 3},
+		{ID: "busy", Queue: "busy", RunAt: now, MaxAttempts: 3},
+	} {
+		if err := s.SaveJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.ClaimJobs(ctx, "busy", "w", 1, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RemoveJob(ctx, "other", "ready"); !errors.Is(err, storage.ErrJobNotFound) {
+		t.Fatalf("delete from another queue = %v, want ErrJobNotFound", err)
+	}
+	if err := s.RemoveJob(ctx, "q", "missing"); !errors.Is(err, storage.ErrJobNotFound) {
+		t.Fatalf("delete of a missing job = %v, want ErrJobNotFound", err)
+	}
+	if err := s.RemoveJob(ctx, "busy", "busy"); !errors.Is(err, storage.ErrJobNotRemovable) {
+		t.Fatalf("delete of a processing job = %v, want ErrJobNotRemovable", err)
+	}
+	for _, id := range []string{"ready", "later"} {
+		if err := s.RemoveJob(ctx, "q", id); err != nil {
+			t.Fatalf("delete %s: %v", id, err)
+		}
+	}
+	if claimed, _ := s.ClaimJobs(ctx, "q", "w", 10, time.Minute); len(claimed) != 0 {
+		t.Fatalf("claimed %d deleted jobs", len(claimed))
 	}
 }

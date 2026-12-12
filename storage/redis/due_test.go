@@ -34,7 +34,12 @@ func TestConformanceCluster(t *testing.T) {
 		if err := rdb.Ping(context.Background()).Err(); err != nil {
 			t.Skipf("cluster not available: %v", err)
 		}
-		t.Cleanup(func() { rdb.Close() })
+
+		t.Cleanup(func() {
+			if err := rdb.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		// A prefix per test keeps tests apart without flushing.
 		return Use(rdb, WithPrefix(fmt.Sprintf("hydra-test-%d", time.Now().UnixNano())))
 	})

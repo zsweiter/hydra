@@ -17,7 +17,7 @@ func TestUpsertRejectsHostileRules(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	for name, rule := range map[string]ScheduleRule{
 		"interval with unknown zone": IntervalRule(time.Minute).WithTimezone("Mars/Olympus"),

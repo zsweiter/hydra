@@ -13,6 +13,9 @@ type Health struct {
 	down     map[string]bool
 	restarts atomic.Int64
 	workers  atomic.Int64
+
+	barrierWaits    atomic.Int64
+	barrierTimeouts atomic.Int64
 }
 
 func (h *Health) set(stream string, consuming bool) {
@@ -24,6 +27,7 @@ func (h *Health) set(stream string, consuming bool) {
 	if h.down == nil {
 		h.down = map[string]bool{}
 	}
+
 	if consuming {
 		delete(h.down, stream)
 	} else {
@@ -40,6 +44,7 @@ func (h *Health) Down() []string {
 	for name := range h.down {
 		down = append(down, name)
 	}
+
 	slices.Sort(down)
 	return down
 }
@@ -58,5 +63,30 @@ func (h *Health) Workers() int64 {
 func (h *Health) addWorker(n int64) {
 	if h != nil {
 		h.workers.Add(n)
+	}
+}
+
+// BarrierWaits returns how many messages the barrier (see
+// Barrierer) held, waiting for those published before it.
+func (h *Health) BarrierWaits() int64 {
+	return h.barrierWaits.Load()
+}
+
+// BarrierTimeouts returns how many held messages applied after
+// BarrierTimeout, before those published earlier were
+// processed: a message that keeps failing holds the rest.
+func (h *Health) BarrierTimeouts() int64 {
+	return h.barrierTimeouts.Load()
+}
+
+func (h *Health) addBarrierWait() {
+	if h != nil {
+		h.barrierWaits.Add(1)
+	}
+}
+
+func (h *Health) addBarrierTimeout() {
+	if h != nil {
+		h.barrierTimeouts.Add(1)
 	}
 }

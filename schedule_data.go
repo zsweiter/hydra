@@ -146,7 +146,7 @@ const (
 var (
 	// ErrScheduleNotFound reports a schedule that does not
 	// exist in the queue.
-	ErrScheduleNotFound = errors.New("schedule not found")
+	ErrScheduleNotFound = storage.ErrScheduleNotFound
 	// ErrScheduleEnded reports a schedule that will not run
 	// again: finished, cancelled or archived.
 	ErrScheduleEnded = errors.New("schedule ended")
@@ -226,6 +226,9 @@ func (q *queue) ChangeScheduleData(ctx context.Context, queueName QueueName, sch
 		old.Status = ScheduleArchived
 		old.NextRunAt = nil
 		old.Version = 0
+		// A revision is history, not a member of the group: the
+		// group counts and changes schedules.
+		old.Group = ""
 		old.Metadata = maps.Clone(cur.Metadata)
 		if old.Metadata == nil {
 			old.Metadata = map[string]string{}

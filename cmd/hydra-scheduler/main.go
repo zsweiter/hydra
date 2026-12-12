@@ -1,10 +1,12 @@
 // Command hydra-scheduler is the scheduler of a message broker
-// (NATS JetStream for now). It exposes no API: it consumes
-// recurrence definitions (CloudEvents in binary mode, see
-// docs/CONTRACT.md) published under a subject prefix
-// (schedule.notification.billing) and publishes their
-// occurrences, with the same body, on the subject without it
-// (notification.billing). Messages without a recurrence are
+// (NATS JetStream for now). It consumes recurrence definitions
+// (CloudEvents in binary mode, see docs/CONTRACT.md) published
+// under a subject prefix (schedule.notification.billing) and
+// publishes their occurrences, with the same body, on the
+// subject without it (notification.billing). Builds tagged http
+// (the <version>-<store>-http images) can take the definitions
+// over HTTP instead (GATEWAY_ADDR, docs/GATEWAY.md): one or the
+// other, never both. Messages without a recurrence are
 // ignored. An optional internal admin port serves health checks
 // and metrics, and subcommands inspect the store (run
 // "hydra-scheduler help").
@@ -19,7 +21,7 @@
 //	BROKER_URL    <transport>://<server>[,<server>...]; the scheme picks the
 //	                    transport, written once (default: nats://127.0.0.1:4222)
 //	SCHEDULE_SOURCES comma-separated streams (topics) where definitions are
-//	                    published (required)
+//	                    published (required, unless GATEWAY_ADDR)
 //	SCHEDULE_PREFIX  prefix marking a definition: one on <prefix><subject>
 //	                    schedules occurrences on <subject> (default: schedule.)
 //	SCHEDULE_GROUP   consumer group the instances share (default: hydra-scheduler)
@@ -59,6 +61,20 @@
 //	NATS_USER, NATS_PASSWORD, NATS_TOKEN
 //	NATS_TLS_CA         CA bundle to verify the server
 //	NATS_TLS_CERT, NATS_TLS_KEY  client certificate (mutual TLS)
+//
+//	HTTP gateway (builds tagged http). GATEWAY_ADDR makes it the only
+//	way definitions come in: SCHEDULE_SOURCES, SCHEDULE_GROUP,
+//	SCHEDULE_START_FROM and NATS_SUBJECTS are then refused, and the
+//	broker only publishes occurrences:
+//	GATEWAY_ADDR        listen address, e.g. :9000 (default: off)
+//	GATEWAY_AUTH_FILE   users, tokens, nkeys or operator, nats-server's
+//	                    field names as JSON (required unless GATEWAY_INSECURE=1)
+//	GATEWAY_INSECURE    1: no authentication, every permission
+//	GATEWAY_TLS_CERT, GATEWAY_TLS_KEY  serve HTTPS
+//	GATEWAY_TLS_CLIENT_CA  verify client certificates (verify_and_map)
+//	GATEWAY_SUBJECTS    definition subjects written to (default: <prefix>>)
+//	GATEWAY_SOURCE      CloudEvents source of REST definitions (default: /hydra/gateway)
+//	GATEWAY_BASE_PATH   serve under a path prefix
 //
 // Settings renamed since 0.2.3 (HYDRA_STORE, NATS_URL, STREAMS,
 // SUBJECT_PREFIX, CONSUMER, DELIVER, SUBJECTS) still work, with a
@@ -140,8 +156,8 @@ func run(ctx context.Context, log logger.Logger) error {
 	}
 
 	setMemoryLimit(log)
-	if len(cfg.broker.sources) == 0 {
-		return errors.New("SCHEDULE_SOURCES is required")
+	if cfg.ingress == ingressBroker && len(cfg.broker.sources) == 0 {
+		return errors.New("SCHEDULE_SOURCES is required (or, in a build with the HTTP gateway, GATEWAY_ADDR to take definitions over HTTP)")
 	}
 
 	// Shutdown, on SIGTERM or SIGINT, runs in this order, the
@@ -157,7 +173,12 @@ func run(ctx context.Context, log logger.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+
+	defer func() {
+		if err := store.Close(); err != nil {
+			log.Error(fmt.Errorf("close store: %w", err))
+		}
+	}()
 
 	br, err := cfg.transport.open(ctx, cfg.broker, log)
 	if err != nil {
@@ -202,8 +223,22 @@ func run(ctx context.Context, log logger.Logger) error {
 		}
 	}()
 
+	// Definitions come over HTTP or from the broker, never both.
+	var gw *gatewayServer
+	if cfg.ingress == ingressHTTP {
+		if gw, err = startGateway(ctx, cfg, b, store, log); err != nil {
+			return err
+		}
+		// Deferred after the scheduler's stop, so it runs first:
+		// no new definitions, then those under way are saved.
+		defer gw.stop()
+	}
+
 	if cfg.adminAddr != "" {
-		ops := &opsServer{broker: br, store: store, svc: svc, bridge: b}
+		ops := &opsServer{broker: br, store: store, svc: svc, bridge: b, ingress: cfg.ingress}
+		if gw != nil {
+			ops.gateway = gw.metrics
+		}
 		go ops.serve(ctx, cfg.adminAddr, log)
 	}
 	if cfg.pprofAddr != "" {
@@ -217,7 +252,7 @@ func run(ctx context.Context, log logger.Logger) error {
 
 	log.Info("hydra-scheduler started", logger.Fields{
 		"tzdata": tzSource, "tzdata_version": tzVersion,
-		"version": version, "transport": cfg.transport.name, "sources": cfg.broker.sources,
+		"version": version, "transport": cfg.transport.name, "ingress": cfg.ingress, "sources": cfg.broker.sources,
 		"prefix": cfg.broker.prefix, "group": cfg.broker.group, "max_data": cfg.maxData,
 		"sync_interval": cfg.syncInterval.String(), "history_ttl": cfg.historyTTL.String(),
 		"history_revisions": cfg.historyRevisions,
@@ -228,10 +263,21 @@ func run(ctx context.Context, log logger.Logger) error {
 		log.Warn("systemd notify failed", logger.Fields{"error": err.Error()})
 	}
 	stopping := context.AfterFunc(ctx, func() {
-		sdNotify("STOPPING=1")
+		if err := sdNotify("STOPPING=1"); err != nil {
+			log.Warn("systemd notify failed", logger.Fields{"error": err.Error()})
+		}
 		log.Info("shutting down", logger.Fields{"timeout": cfg.shutdownTimeout.String()})
 	})
 	defer stopping()
+
+	if gw != nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-gw.failed:
+			return err
+		}
+	}
 
 	return br.Consume(ctx, b)
 }

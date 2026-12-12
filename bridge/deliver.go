@@ -14,12 +14,12 @@ import (
 // occurrenceHeaders are the header names every occurrence sets,
 // resolved once for the binding.
 type occurrenceHeaders struct {
-	id, time, schedule, occurrence, revision, trace string
+	id, time, schedule, occurrence, revision, trace, group string
 }
 
 // occurrenceSlots is how many headers an occurrence adds to its
 // template.
-const occurrenceSlots = 6
+const occurrenceSlots = 7
 
 func newOccurrenceHeaders(b contract.Binding) occurrenceHeaders {
 	return occurrenceHeaders{
@@ -29,6 +29,7 @@ func newOccurrenceHeaders(b contract.Binding) occurrenceHeaders {
 		occurrence: b.Header(contract.AttrOccurrence),
 		revision:   b.Header(contract.AttrRevision),
 		trace:      b.Header(contract.AttrTrace),
+		group:      b.Header(contract.AttrGroupOf),
 	}
 }
 
@@ -37,7 +38,7 @@ func newOccurrenceHeaders(b contract.Binding) occurrenceHeaders {
 func (b *Bridge) occurrenceAttr(name string) bool {
 	switch name {
 	case contract.AttrID, contract.AttrTime, contract.AttrSchedule,
-		contract.AttrOccurrence, contract.AttrRevision, contract.AttrTrace:
+		contract.AttrOccurrence, contract.AttrRevision, contract.AttrTrace, contract.AttrGroupOf:
 		return true
 	}
 	return false
@@ -142,6 +143,7 @@ func (b *Bridge) occurrence(job *domain.Job, published string) Message {
 		{n.schedule, meta[metaID]},
 		{n.revision, meta[metaRevision]},
 		{n.trace, meta[metaTrace]},
+		{n.group, meta[metaGroup]},
 	} {
 		if h.value != "" {
 			slots = header.setSlot(h.name, h.value, slots)

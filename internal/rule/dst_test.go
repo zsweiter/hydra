@@ -153,7 +153,7 @@ func TestRepeatedHourEveryMinuteFiresOnce(t *testing.T) {
 			t.Fatalf("local time %s fired twice", local)
 		}
 		seen[local] = true
-		if i > 0 && o.Sub(got[i-1]) != time.Minute && !(local == "04-05 00:00" && o.Sub(got[i-1]) == time.Hour+time.Minute) {
+		if i > 0 && o.Sub(got[i-1]) != time.Minute && (local != "04-05 00:00" || o.Sub(got[i-1]) != time.Hour+time.Minute) {
 			t.Fatalf("gap of %s at %s", o.Sub(got[i-1]), local)
 		}
 	}

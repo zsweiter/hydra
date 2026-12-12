@@ -30,6 +30,7 @@ func jobFields(job *domain.Job) []any {
 		"id", job.ID,
 		"name", job.Name,
 		"queue", job.Queue,
+		"group", job.Group,
 		"data", job.Data,
 		"metadata", codec.MarshalMap(job.Metadata),
 		"run_at", job.RunAt.UnixMilli(),
@@ -73,20 +74,24 @@ func (s *Storage) queueSaveJob(ctx context.Context, pipe redis.Pipeliner, job *d
 	if job.ScheduleID != nil {
 		pipe.ZAdd(ctx, s.k.scheduleJobs(*job.ScheduleID), redis.Z{Score: float64(job.CreatedAt.UnixMilli()), Member: job.ID})
 	}
+	if job.Group != "" {
+		pipe.ZAdd(ctx, s.k.groupJobs(job.Group), redis.Z{Score: float64(job.CreatedAt.UnixMilli()), Member: job.ID})
+	}
 }
 
-func (s *Storage) RemoveJob(ctx context.Context, jobID string) error {
-	fields, err := s.rdb.HMGet(ctx, s.k.job(jobID), "status", "queue", "schedule_id").Result()
+func (s *Storage) RemoveJob(ctx context.Context, queue domain.QueueName, jobID string) error {
+	fields, err := s.rdb.HMGet(ctx, s.k.job(jobID), "status", "queue", "schedule_id", "group").Result()
 	if err != nil {
 		return err
 	}
-	if fields[0] == nil {
-		return fmt.Errorf("job not found: %s", jobID)
+
+	if fields[0] == nil || fmt.Sprint(fields[1]) != string(queue) {
+		return fmt.Errorf("%w: %s", storage.ErrJobNotFound, jobID)
 	}
 
 	status := fmt.Sprint(fields[0])
 	if status == "processing" || status == "completed" {
-		return fmt.Errorf("cannot remove processing/completed job: %s", jobID)
+		return fmt.Errorf("%w: %s", storage.ErrJobNotRemovable, jobID)
 	}
 
 	pipe := s.rdb.Pipeline()
@@ -95,6 +100,9 @@ func (s *Storage) RemoveJob(ctx context.Context, jobID string) error {
 	pipe.ZRem(ctx, s.k.scheduled(), jobID)
 	if sid, ok := fields[2].(string); ok && sid != "" {
 		pipe.ZRem(ctx, s.k.scheduleJobs(sid), jobID)
+	}
+	if g, ok := fields[3].(string); ok && g != "" {
+		pipe.ZRem(ctx, s.k.groupJobs(g), jobID)
 	}
 
 	_, err = pipe.Exec(ctx)
@@ -158,6 +166,7 @@ func parseJob(data map[string]string) *domain.Job {
 		ID:             data["id"],
 		Name:           data["name"],
 		Queue:          data["queue"],
+		Group:          data["group"],
 		Data:           []byte(data["data"]),
 		Metadata:       codec.UnmarshalMap(data["metadata"]),
 		Priority:       int(parseInt(data["priority"])),
@@ -548,7 +557,20 @@ func (s *Storage) RecoverOrphaned(ctx context.Context, before time.Time) (int, e
 	return s.requeue(ctx, s.k.leases(), ids, beforeMs)
 }
 
+// ListJobs reads the index of the schedule, or else of the
+// group, newest first, and checks the group of each job when
+// both are set.
 func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.Job, error) {
+	var index string
+	switch {
+	case q.ScheduleID != "":
+		index = s.k.scheduleJobs(q.ScheduleID)
+	case q.Group != "":
+		index = s.k.groupJobs(q.Group)
+	default:
+		return nil, nil
+	}
+
 	before := q.Before
 	if before.IsZero() {
 		before = time.Now().Add(time.Millisecond)
@@ -556,13 +578,14 @@ func (s *Storage) ListJobs(ctx context.Context, q storage.JobQuery) ([]*domain.J
 
 	var result []*domain.Job
 	for start := int64(0); ; start += 100 {
-		ids, err := s.rdb.ZRevRange(ctx, s.k.scheduleJobs(q.ScheduleID), start, start+99).Result()
+		ids, err := s.rdb.ZRevRange(ctx, index, start, start+99).Result()
 		if err != nil {
 			return nil, err
 		}
 		for _, id := range ids {
 			job, err := s.loadJob(ctx, id)
 			if err != nil || !job.UpdatedAt.Before(before) ||
+				(q.Group != "" && job.Group != q.Group) ||
 				(len(q.Statuses) > 0 && !slices.Contains(q.Statuses, job.Status)) {
 				continue
 			}

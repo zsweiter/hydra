@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,10 @@ type config struct {
 	historyRevisions int
 	shutdownTimeout  time.Duration
 	pprofAddr        string
+	gateway          gatewayConfig
+	// ingress is where definitions come from: ingressBroker,
+	// or ingressHTTP with GATEWAY_ADDR. Never both.
+	ingress string
 }
 
 // defaultBrokerURL is the BROKER_URL used when unset.
@@ -111,6 +116,7 @@ func loadConfig() (config, error) {
 		{"HISTORY_TTL", "P7D", &cfg.historyTTL, false},
 		{"SHUTDOWN_TIMEOUT", "PT5S", &cfg.shutdownTimeout, true},
 	}
+
 	for _, v := range durations {
 		d, err := parseDuration(env(v.name, v.fallback))
 		if err != nil || d < 0 || (v.positive && d == 0) {
@@ -118,11 +124,27 @@ func loadConfig() (config, error) {
 		}
 		*v.dst = d
 	}
+
 	// 0 keeps every archived revision.
 	if cfg.historyRevisions, err = strconv.Atoi(env("HISTORY_REVISIONS", "3")); err != nil || cfg.historyRevisions < 0 {
 		return cfg, fmt.Errorf("HISTORY_REVISIONS must be a non-negative integer")
 	}
+
 	cfg.broker.drain = cfg.shutdownTimeout
+	if cfg.gateway, err = loadGatewayConfig(); err != nil {
+		return cfg, err
+	}
+
+	cfg.ingress = ingressBroker
+	if cfg.gateway.addr != "" {
+		cfg.ingress = ingressHTTP
+		cfg.broker.publishOnly = true
+		for _, k := range append(slices.Clone(brokerConsumeEnv), cfg.transport.consumeEnv...) {
+			if getenv(k) != "" {
+				return cfg, fmt.Errorf("%s consumes definitions from the broker, but GATEWAY_ADDR takes them over HTTP: one or the other, unset %s or GATEWAY_ADDR", k, k)
+			}
+		}
+	}
 
 	return cfg, nil
 }

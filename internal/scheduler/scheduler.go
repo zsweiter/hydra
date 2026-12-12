@@ -242,22 +242,23 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		s.drainEvents(ctx)
 
 		select {
+		// Store errors are logged inside and retried by the loop.
 		case <-s.reloadChan:
-			s.reload(ctx)
+			_ = s.reload(ctx)
 			continue
 		case <-s.resyncChan:
-			s.sync(ctx)
+			_ = s.sync(ctx)
 			continue
 		default:
 		}
 
 		now := time.Now()
 		if s.truncated && s.idle() {
-			s.reload(ctx)
+			_ = s.reload(ctx) // logged by reload; retried
 			continue
 		}
 		if !now.Before(s.refillAt) {
-			s.extend(ctx)
+			_ = s.extend(ctx) // logged by extend; retried
 			continue
 		}
 
@@ -284,10 +285,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			timer.Stop()
 		case <-s.reloadChan:
 			timer.Stop()
-			s.reload(ctx)
+			_ = s.reload(ctx) // logged by reload; retried
 		case <-s.resyncChan:
 			timer.Stop()
-			s.sync(ctx)
+			_ = s.sync(ctx) // logged by sync; retried
 		case <-timer.C:
 		}
 	}

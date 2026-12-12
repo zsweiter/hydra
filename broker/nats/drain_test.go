@@ -40,9 +40,9 @@ func (h *holdHandler) Handle(ctx context.Context, msgs []bridge.Message) []bridg
 
 // consumeOne starts Consume on the definitions stream of s,
 // publishes one message and stops Consume once h holds it. It
-// returns h's context error and how long Consume took to
-// return after the stop.
-func consumeOne(t *testing.T, js jetstream.JetStream, s testStream, h *holdHandler, drain time.Duration) (error, time.Duration) {
+// returns how long Consume took to return after the stop and
+// h's context error.
+func consumeOne(t *testing.T, js jetstream.JetStream, s testStream, h *holdHandler, drain time.Duration) (time.Duration, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -71,14 +71,15 @@ func consumeOne(t *testing.T, js jetstream.JetStream, s testStream, h *holdHandl
 	case <-time.After(10 * time.Second):
 		t.Fatal("Consume did not return")
 	}
-	return <-h.ctxErr, time.Since(stopped)
+	ctxErr := <-h.ctxErr
+	return time.Since(stopped), ctxErr
 }
 
 func TestConsume_DrainFinishesMessagesReceived(t *testing.T) {
 	js, streams := testJetStream(t, 1)
 	h := &holdHandler{hold: 300 * time.Millisecond, started: make(chan struct{}, 1), ctxErr: make(chan error, 1)}
 
-	ctxErr, _ := consumeOne(t, js, streams[0], h, 5*time.Second)
+	_, ctxErr := consumeOne(t, js, streams[0], h, 5*time.Second)
 	if ctxErr != nil {
 		t.Fatalf("handler context ended during the drain: %v", ctxErr)
 	}
@@ -109,7 +110,7 @@ func TestConsume_DrainTimeoutBoundsShutdown(t *testing.T) {
 	js, streams := testJetStream(t, 1)
 	h := &holdHandler{hold: time.Minute, started: make(chan struct{}, 1), ctxErr: make(chan error, 1)}
 
-	ctxErr, took := consumeOne(t, js, streams[0], h, 200*time.Millisecond)
+	took, ctxErr := consumeOne(t, js, streams[0], h, 200*time.Millisecond)
 	if !errors.Is(ctxErr, context.Canceled) {
 		t.Fatalf("handler context %v, want cancelled past the drain timeout", ctxErr)
 	}

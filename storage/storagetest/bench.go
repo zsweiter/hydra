@@ -397,7 +397,12 @@ func benchFirePeak(direct bool, concurrency int) func(*testing.B, storage.Storag
 		}
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); sched.Run(runCtx) }()
+		go func() {
+			defer close(done)
+			if err := sched.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				b.Error(err)
+			}
+		}()
 
 		deadline := time.Now().Add(5 * time.Minute)
 		for sched.Stats().Claimed < int64(n) {

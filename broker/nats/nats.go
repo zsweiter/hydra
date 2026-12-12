@@ -67,6 +67,12 @@ type Config struct {
 	// 5s.
 	DrainTimeout time.Duration
 
+	// BarrierTimeout bounds how long a message the handler
+	// reports as a barrier (see Barrierer) waits for those
+	// published before it to be processed; past it, it applies
+	// anyway. Default 10s, at most half of AckWait.
+	BarrierTimeout time.Duration
+
 	// Health, if set, reports the streams not being consumed
 	// and how often consumers were recreated.
 	Health *Health
@@ -99,6 +105,11 @@ func (c *Config) defaults() {
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = 5 * time.Second
 	}
+	if c.BarrierTimeout <= 0 {
+		c.BarrierTimeout = 10 * time.Second
+	}
+
+	c.BarrierTimeout = min(c.BarrierTimeout, c.AckWait/2)
 	if c.Logger == nil {
 		c.Logger = logger.DefaultLogger
 	}

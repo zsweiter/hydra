@@ -41,7 +41,11 @@ func TestCluster_EachOccurrenceOnce(t *testing.T) {
 		if err := q.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer q.Stop(context.Background())
+		defer func() {
+			if err := q.Stop(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
 		queues = append(queues, q)
 	}
 

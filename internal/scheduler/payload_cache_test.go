@@ -59,7 +59,7 @@ func TestPayloadCacheByRevision(t *testing.T) {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go s.Run(runCtx)
+	go func() { _ = s.Run(runCtx) }() // only returns ctx.Err(); not awaited
 
 	time.Sleep(300 * time.Millisecond)
 	if full, light := store.full.Load(), store.light.Load(); full != 1 || light < 5 {

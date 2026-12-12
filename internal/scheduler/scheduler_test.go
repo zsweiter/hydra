@@ -17,7 +17,7 @@ func runScheduler(t *testing.T, store *memory.Storage) context.CancelFunc {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go s.Run(ctx)
+	go func() { _ = s.Run(ctx) }() // only returns ctx.Err(); not awaited
 	return cancel
 }
 

@@ -23,7 +23,7 @@ const migrationLock = 0x6879647261 // "hydra"
 // -schemaVersion. A database built for one flavor is upgraded
 // by the other on its next boot instead of being skipped: the
 // full schema is a superset, and every DDL is idempotent.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // current reports whether the stored version is up to date for
 // this build's flavor.
@@ -62,7 +62,7 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLock); err != nil {
 		return err
@@ -98,6 +98,10 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 	//     dispatcher's next wake-up, idx_jobs_completed purges.
 	//   - idx_schedules_window serves window loads and
 	//     idx_schedules_changed the syncs between instances.
+	//   - the group indexes are partial on group_name <> '', so
+	//     ungrouped rows (most of them) are never written to
+	//     them. Schedule members page in byte order (COLLATE
+	//     "C"), as IDs compare in Go.
 	_, err = tx.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS ha_jobs (
 			id TEXT PRIMARY KEY,
@@ -123,6 +127,11 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 		CREATE INDEX IF NOT EXISTS idx_jobs_scheduled ON ha_jobs(run_at) WHERE status = 'scheduled';
 		CREATE INDEX IF NOT EXISTS idx_jobs_completed ON ha_jobs(updated_at) WHERE status = 'completed';
 		CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON ha_jobs(schedule_id, updated_at);
+		-- Groups (schema version 4); a constant default adds the
+		-- column without rewriting the table.
+		ALTER TABLE ha_jobs ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT '';
+		CREATE INDEX IF NOT EXISTS idx_jobs_group_status ON ha_jobs(group_name, status) WHERE group_name <> '';
+		CREATE INDEX IF NOT EXISTS idx_jobs_group_updated ON ha_jobs(group_name, updated_at) WHERE group_name <> '';
 
 		CREATE TABLE IF NOT EXISTS ha_leases (
 			job_id TEXT PRIMARY KEY REFERENCES ha_jobs(id) ON DELETE CASCADE,
@@ -165,6 +174,8 @@ func (s *Storage) migrateOnce(ctx context.Context) error {
 		DROP INDEX IF EXISTS idx_schedules_due;
 		CREATE INDEX IF NOT EXISTS idx_schedules_window ON ha_schedules(next_run_at NULLS FIRST, shard) WHERE status = 0;
 		CREATE INDEX IF NOT EXISTS idx_schedules_changed ON ha_schedules(updated_at) WHERE status = 0;
+		ALTER TABLE ha_schedules ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT '';
+		CREATE INDEX IF NOT EXISTS idx_schedules_group ON ha_schedules(group_name, id COLLATE "C") WHERE group_name <> '';
 
 		CREATE TABLE IF NOT EXISTS ha_instances (
 			id TEXT PRIMARY KEY,

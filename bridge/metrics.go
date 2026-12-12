@@ -36,6 +36,12 @@ type Metrics struct {
 	// rollback), each a new revision.
 	DataChanges atomic.Int64
 
+	// GroupChanges counts changes of a whole group applied
+	// (pause, resume, cancel, delete), and GroupMembersChanged
+	// the schedules they changed.
+	GroupChanges        atomic.Int64
+	GroupMembersChanged atomic.Int64
+
 	// DefinitionsUnknown counts state changes discarded because
 	// their schedule does not exist.
 	DefinitionsUnknown atomic.Int64

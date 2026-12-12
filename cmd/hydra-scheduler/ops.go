@@ -29,6 +29,10 @@ type opsServer struct {
 	store  storage.ScheduleStore
 	svc    *scheduling.Service
 	bridge *bridge.Bridge
+	// gateway writes the HTTP gateway's metrics (none when off).
+	gateway func(io.Writer)
+	// ingress is where definitions come from: broker or http.
+	ingress string
 }
 
 func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
@@ -36,7 +40,7 @@ func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
 	// Three probes, from least to most demanding (see probe.go):
 	// alive, able to work, and working.
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "ok")
+		_, _ = fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", o.ready)
 	mux.HandleFunc("GET /healthz", o.healthy)
@@ -47,7 +51,9 @@ func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdown)
+		if err := srv.Shutdown(shutdown); err != nil {
+			log.Warn("ops server shutdown", logger.Fields{"error": err.Error()})
+		}
 	}()
 
 	log.Info("ops server listening", logger.Fields{"addr": addr})
@@ -57,13 +63,14 @@ func (o *opsServer) serve(ctx context.Context, addr string, log logger.Logger) {
 }
 
 // ready reports whether the broker connection is up, every
-// stream is being consumed and the store answers.
+// stream is being consumed (when definitions come from the
+// broker) and the store answers.
 func (o *opsServer) ready(w http.ResponseWriter, r *http.Request) {
 	if msg := o.notReady(r.Context()); msg != "" {
 		http.Error(w, msg, http.StatusServiceUnavailable)
 		return
 	}
-	fmt.Fprintln(w, "ok")
+	_, _ = fmt.Fprintln(w, "ok")
 }
 
 // healthy reports whether it is ready and its occurrences go
@@ -78,7 +85,7 @@ func (o *opsServer) healthy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("delivery failing: %d schedules stalled", n), http.StatusServiceUnavailable)
 		return
 	}
-	fmt.Fprintln(w, "ok")
+	_, _ = fmt.Fprintln(w, "ok")
 }
 
 // notReady returns why the scheduler cannot work, or "".
@@ -126,6 +133,9 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 	} {
 		fmt.Fprintf(&b, "hydra_definitions_total{result=%q} %d\n", r.result, r.v.Load())
 	}
+
+	counter("hydra_group_changes_total", "Changes of a whole group applied (pause, resume, cancel, delete).", m.GroupChanges.Load())
+	counter("hydra_group_members_changed_total", "Schedules changed by changes of their group.", m.GroupMembersChanged.Load())
 	counter("hydra_occurrences_published_total", "Occurrences published to the broker.", m.OccurrencesPublished.Load())
 	counter("hydra_publish_errors_total", "Occurrences the broker did not accept (published again with backoff).", m.PublishErrors.Load())
 	histogram(&b, "hydra_publish_delay_seconds", "How late occurrences were published compared to when they were due.", &m.PublishDelay)
@@ -146,21 +156,24 @@ func (o *opsServer) metrics(w http.ResponseWriter, _ *http.Request) {
 		m.StoreErrors.Load(), st.StoreErrors)
 
 	o.broker.WriteMetrics(&b)
+	if o.gateway != nil {
+		o.gateway(&b)
+	}
 
-	fmt.Fprintf(&b, "# HELP hydra_build_info The running version.\n# TYPE hydra_build_info gauge\nhydra_build_info{version=%q} 1\n", version)
+	fmt.Fprintf(&b, "# HELP hydra_build_info The running version.\n# TYPE hydra_build_info gauge\nhydra_build_info{version=%q,ingress=%q} 1\n", version, o.ingress)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	fmt.Fprint(w, b.String())
+	_, _ = fmt.Fprint(w, b.String())
 }
 
 // writeCounter and writeGauge write one metric in the
 // Prometheus text format.
 func writeCounter(w io.Writer, name, help string, v int64) {
-	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
 }
 
 func writeGauge(w io.Writer, name, help string, v float64) {
-	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, v)
+	_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, v)
 }
 
 // histogram writes h in the Prometheus text format.

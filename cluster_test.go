@@ -37,7 +37,7 @@ func startInstance(t *testing.T, store storage.Storage, handled *atomic.Int64) (
 		t.Fatal(err)
 	}
 	return q, func() {
-		q.Stop(context.Background())
+		stopQueue(t, context.Background(), q)
 		cancel()
 	}
 }

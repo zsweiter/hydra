@@ -47,7 +47,9 @@ func FuzzMarshalMap(f *testing.F) {
 		}
 		want, _ := json.Marshal(m)
 		var ref map[string]string
-		json.Unmarshal(want, &ref)
+		if err := json.Unmarshal(want, &ref); err != nil {
+			t.Fatal(err)
+		}
 		if !maps.Equal(got, ref) {
 			t.Fatalf("got %v, json.Marshal gives %v", got, ref)
 		}

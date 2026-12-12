@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -13,15 +14,16 @@ import (
 	"github.com/zsweiter/hydra/storage/internal/codec"
 )
 
-const scheduleColumns = `id, name, queue, data, metadata,
+const scheduleColumns = `id, name, queue, data, metadata, group_name,
 	rule_type, rule_expression, rule_interval_ms, rule_interval_nanos,
 	start_at, end_at, timezone, rule_offset_nanos,
 	status, misfire_policy, last_run_at, next_run_at,
 	priority, max_jobs, generated_jobs, version, created_at, updated_at`
 
 // lightColumns are scheduleColumns without the payload (data,
-// metadata), for the scheduler's window loads.
-const lightColumns = `id, name, queue, NULL, NULL,
+// metadata), for the scheduler's window loads. The group
+// stays: the jobs built from them carry it.
+const lightColumns = `id, name, queue, NULL, NULL, group_name,
 	rule_type, rule_expression, rule_interval_ms, rule_interval_nanos,
 	start_at, end_at, timezone, rule_offset_nanos,
 	status, misfire_policy, last_run_at, next_run_at,
@@ -41,7 +43,7 @@ func scanSchedule(row scanner) (*domain.JobSchedule, error) {
 	var createdAtMillis, updatedAtMillis int64
 
 	if err := row.Scan(
-		&sch.ID, &sch.Name, &sch.Queue, &sch.Data, &meta,
+		&sch.ID, &sch.Name, &sch.Queue, &sch.Data, &meta, &sch.Group,
 		&sch.Rule.Type, &sch.Rule.Expression, &sch.Rule.IntervalMs, &sch.Rule.IntervalNanos,
 		&startAt, &endAt, &sch.Rule.Timezone, &offsetNanos,
 		&statusInt, &misfireInt, &lastRun, &nextRun,
@@ -81,7 +83,7 @@ func (s *Storage) selectSchedulesSQL(ctx context.Context, query string, args ...
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var result []*domain.JobSchedule
 	for rows.Next() {
@@ -102,12 +104,13 @@ func (s *Storage) SaveSchedule(ctx context.Context, schedule *domain.JobSchedule
 // version at least as new: the WHERE of the upsert makes that
 // a no-op, detected through the affected row count.
 const upsertSchedule = `INSERT INTO ha_schedules(` + scheduleColumns + `, shard)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			queue = excluded.queue,
 			data = excluded.data,
 			metadata = excluded.metadata,
+			group_name = excluded.group_name,
 			rule_type = excluded.rule_type,
 			rule_expression = excluded.rule_expression,
 			rule_interval_ms = excluded.rule_interval_ms,
@@ -139,13 +142,15 @@ func (s *Storage) SaveSchedules(ctx context.Context, schedules []*domain.JobSche
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+
+	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, upsertSchedule)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
+
+	defer func() { _ = stmt.Close() }()
 
 	now := time.Now().UnixMilli()
 	for i, schedule := range schedules {
@@ -160,6 +165,7 @@ func (s *Storage) SaveSchedules(ctx context.Context, schedules []*domain.JobSche
 			schedule.Queue,
 			schedule.Data,
 			codec.MarshalMap(schedule.Metadata),
+			schedule.Group,
 			string(schedule.Rule.Type),
 			schedule.Rule.Expression,
 			schedule.Rule.IntervalMs,
@@ -205,7 +211,7 @@ func (s *Storage) ClaimOccurrences(ctx context.Context, claims []storage.Claim) 
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, `
 		UPDATE ha_schedules SET
@@ -224,7 +230,7 @@ func (s *Storage) ClaimOccurrences(ctx context.Context, claims []storage.Claim) 
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 
 	now := time.Now().UnixMilli()
 	for i, c := range claims {
@@ -255,14 +261,14 @@ func (s *Storage) ClaimOccurrences(ctx context.Context, claims []storage.Claim) 
 	return result, tx.Commit()
 }
 
-func (s *Storage) DeleteSchedule(ctx context.Context, scheduleID string) error {
+func (s *Storage) RemoveSchedule(ctx context.Context, scheduleID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM ha_schedules WHERE id = ?`, scheduleID)
 	return err
 }
 
-// DeleteSchedules removes several schedules in one transaction
-// (see storage.ScheduleBatchDeleter). Missing IDs are ignored.
-func (s *Storage) DeleteSchedules(ctx context.Context, ids []string) error {
+// RemoveSchedules removes several schedules in one transaction
+// (see storage.ScheduleBatchRemover). Missing IDs are ignored.
+func (s *Storage) RemoveSchedules(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -271,13 +277,14 @@ func (s *Storage) DeleteSchedules(ctx context.Context, ids []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for chunk := range slices.Chunk(ids, maxParams) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ha_schedules WHERE id IN (`+placeholders(len(chunk))+`)`, anySlice(chunk)...); err != nil {
 			return err
 		}
 	}
+
 	return tx.Commit()
 }
 
@@ -346,6 +353,10 @@ func (s *Storage) loadByID(ctx context.Context, columns string, ids []string) ([
 func (s *Storage) LoadSchedule(ctx context.Context, scheduleID string) (*domain.JobSchedule, error) {
 	row := s.reads.QueryRowContext(ctx, `SELECT `+scheduleColumns+` FROM ha_schedules WHERE id = ?`, scheduleID)
 	sch, err := scanSchedule(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %s", storage.ErrScheduleNotFound, scheduleID)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("load schedule: %w", err)
 	}
@@ -367,11 +378,78 @@ func (s *Storage) ListSchedules(ctx context.Context, q storage.ScheduleQuery) ([
 		where += ` AND queue = ?`
 		args = append(args, q.Queue)
 	}
+	if q.Group != "" {
+		where += ` AND group_name = ? AND group_name <> ''`
+		args = append(args, q.Group)
+	}
 
 	where += ` ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`
 	args = append(args, limitOrAll(q.Limit), q.Offset)
 
 	return s.querySchedules(ctx, where, args...)
+}
+
+// GroupMembers returns the IDs of the schedules of a group, in
+// ID order (see storage.ScheduleStore), from idx_schedules_group
+// alone. Ungrouped schedules are no group's members.
+func (s *Storage) GroupMembers(ctx context.Context, q storage.MemberQuery) ([]string, error) {
+	if q.Group == "" {
+		return nil, nil
+	}
+
+	where := `WHERE group_name = ? AND group_name <> '' AND id > ?`
+	args := []any{q.Group, q.After}
+	if len(q.Statuses) > 0 {
+		where += ` AND status IN (` + placeholders(len(q.Statuses)) + `)`
+		for _, st := range q.Statuses {
+			args = append(args, int(st))
+		}
+	}
+	args = append(args, limitOrAll(q.Limit))
+
+	rows, err := s.reads.QueryContext(ctx, `SELECT id FROM ha_schedules `+where+` ORDER BY id LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+
+	return ids, rows.Err()
+}
+
+// GroupScheduleCounts counts the schedules of a group by
+// status, archived revisions included.
+func (s *Storage) GroupScheduleCounts(ctx context.Context, group string) (map[domain.ScheduleStatus]int64, error) {
+	counts := map[domain.ScheduleStatus]int64{}
+	if group == "" {
+		return counts, nil
+	}
+
+	rows, err := s.reads.QueryContext(ctx,
+		`SELECT status, COUNT(*) FROM ha_schedules WHERE group_name = ? AND group_name <> '' GROUP BY status`, group)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var status int
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		counts[domain.ScheduleStatus(status)] = n
+	}
+
+	return counts, rows.Err()
 }
 
 func (s *Storage) UpdateScheduleStatus(ctx context.Context, scheduleID string, status domain.ScheduleStatus) error {

@@ -13,23 +13,49 @@ import (
 // being saved.
 var ErrStaleVersion = errors.New("stale schedule version")
 
+// ErrScheduleNotFound is returned, wrapped, by LoadSchedule for
+// a schedule that is not stored.
+var ErrScheduleNotFound = errors.New("schedule not found")
+
+// ErrJobNotFound and ErrJobNotRemovable are returned, wrapped, by
+// RemoveJob.
+var (
+	ErrJobNotFound     = errors.New("job not found")
+	ErrJobNotRemovable = errors.New("job processing or completed")
+)
+
 // ScheduleQuery selects schedules for listing, newest update
-// first. Empty Statuses and Queue match all.
+// first. Empty Statuses, Queue and Group match all.
 type ScheduleQuery struct {
 	Statuses []domain.ScheduleStatus
 	Queue    domain.QueueName
+	Group    string
 	Limit    int
 	Offset   int
 }
 
-// JobQuery selects jobs of a schedule for listing, newest
-// update first, e.g. the history of its occurrences. Empty
-// Statuses match all; a zero Before means now.
+// JobQuery selects jobs for listing, newest update first: the
+// jobs of a schedule (e.g. the history of its occurrences), of
+// a group, or of both when both are set. One of ScheduleID and
+// Group is required. Empty Statuses match all; a zero Before
+// means now.
 type JobQuery struct {
 	ScheduleID string
+	Group      string
 	Statuses   []domain.JobStatus
 	Before     time.Time
 	Limit      int
+}
+
+// MemberQuery pages through the schedules of a group, in ID
+// order: the IDs after After, up to Limit (all when <= 0).
+// Empty Statuses match all. The empty group, which ungrouped
+// schedules have, has no members: it is not a group.
+type MemberQuery struct {
+	Group    string
+	Statuses []domain.ScheduleStatus
+	After    string
+	Limit    int
 }
 
 // DueQuery selects the active schedules due up to Before,
@@ -146,9 +172,9 @@ type ScheduleStore interface {
 	// schedules are not saved all or nothing.
 	SaveSchedules(ctx context.Context, schedules []*domain.JobSchedule) ([]error, error)
 
-	// DeleteSchedule removes a job schedule permanently.
+	// RemoveSchedule removes a job schedule permanently.
 	// Already-created jobs are unaffected.
-	DeleteSchedule(ctx context.Context, scheduleID string) error
+	RemoveSchedule(ctx context.Context, scheduleID string) error
 
 	// LoadDueSchedules returns the active schedules matching q,
 	// without Data and Metadata: the scheduler keeps a time
@@ -188,6 +214,17 @@ type ScheduleStore interface {
 	// slow down LoadDueSchedules.
 	ListSchedules(ctx context.Context, q ScheduleQuery) ([]*domain.JobSchedule, error)
 
+	// GroupMembers returns the IDs of the schedules of a group
+	// matching q, in ID order, so a caller changing them page
+	// by page does not skip or repeat any. Implementations index
+	// schedules by group.
+	GroupMembers(ctx context.Context, q MemberQuery) ([]string, error)
+
+	// GroupScheduleCounts returns how many schedules of a group
+	// there are by status, archived revisions included. Statuses
+	// without schedules are left out; the empty group has none.
+	GroupScheduleCounts(ctx context.Context, group string) (map[domain.ScheduleStatus]int64, error)
+
 	// PurgeHistory deletes up to limit completed jobs and up to
 	// limit finished, cancelled or archived schedules last
 	// updated before the given time, and returns how many it
@@ -214,9 +251,11 @@ type JobStore interface {
 	// it is scheduled for future promotion.
 	SaveJob(ctx context.Context, job *domain.Job) error
 
-	// RemoveJob deletes a pending or scheduled job by ID.
-	// Returns an error if the job is currently processing.
-	RemoveJob(ctx context.Context, jobID string) error
+	// RemoveJob deletes a pending or scheduled job of queue by
+	// ID. It returns ErrJobNotFound, wrapped, for a job not
+	// stored in queue, and ErrJobNotRemovable for one processing
+	// or completed.
+	RemoveJob(ctx context.Context, queue domain.QueueName, jobID string) error
 
 	// ClaimJobs claims up to n pending jobs for the given
 	// queue, assigning them a lease with the specified TTL.
@@ -259,8 +298,15 @@ type JobStore interface {
 	// Returns the number of jobs recovered.
 	RecoverOrphaned(ctx context.Context, before time.Time) (int, error)
 
-	// ListJobs returns the jobs of a schedule matching q.
+	// ListJobs returns the jobs matching q.
 	ListJobs(ctx context.Context, q JobQuery) ([]*domain.Job, error)
+
+	// GroupJobCounts returns how many jobs of a group there are
+	// by status: pending (waiting to run, retries included),
+	// processing, completed or dead-lettered. Statuses without
+	// jobs are left out; purged jobs are no longer counted. The
+	// empty group has none.
+	GroupJobCounts(ctx context.Context, group string) (map[domain.JobStatus]int64, error)
 
 	// SetQueuePaused persists whether a queue is paused, so
 	// every instance sharing the storage honours it.
@@ -320,26 +366,26 @@ type LightScheduleLoader interface {
 	LoadSchedulesLight(ctx context.Context, ids []string) ([]*domain.JobSchedule, error)
 }
 
-// ScheduleBatchDeleter is implemented by stores that can
+// ScheduleBatchRemover is implemented by stores that can
 // delete several schedules in one round trip. Missing IDs are
-// ignored. Callers fall back to DeleteSchedule per ID.
-type ScheduleBatchDeleter interface {
-	DeleteSchedules(ctx context.Context, ids []string) error
+// ignored. Callers fall back to RemoveSchedule per ID.
+type ScheduleBatchRemover interface {
+	RemoveSchedules(ctx context.Context, ids []string) error
 }
 
-// DeleteSchedules deletes schedules in one round trip when s
+// RemoveSchedules deletes schedules in one round trip when s
 // supports it, or one by one.
-func DeleteSchedules(ctx context.Context, store ScheduleStore, ids []string) error {
+func RemoveSchedules(ctx context.Context, store ScheduleStore, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
 
-	if bd, ok := store.(ScheduleBatchDeleter); ok {
-		return bd.DeleteSchedules(ctx, ids)
+	if bd, ok := store.(ScheduleBatchRemover); ok {
+		return bd.RemoveSchedules(ctx, ids)
 	}
 
 	for _, id := range ids {
-		if err := store.DeleteSchedule(ctx, id); err != nil {
+		if err := store.RemoveSchedule(ctx, id); err != nil {
 			return err
 		}
 	}

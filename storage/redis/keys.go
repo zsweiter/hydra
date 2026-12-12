@@ -52,6 +52,15 @@ func (k *keys) schedule(id string) string     { return k.p + "schedule:" + id }
 func (k *keys) dlq(id string) string          { return k.p + "dlq:" + id }
 func (k *keys) scheduleJobs(id string) string { return k.p + "schedule:" + id + ":jobs" }
 func (k *keys) due(shard int) string          { return k.dueKeys[shard] }
+
+// groupSchedules holds the schedule IDs of a group, all scored
+// 0 so they page by ID with ZRANGEBYLEX. Ungrouped schedules
+// have none.
+func (k *keys) groupSchedules(group string) string { return k.p + "groups:schedules:" + group }
+
+// groupJobs holds the job IDs of a group, scored by creation
+// time like a schedule's jobs index.
+func (k *keys) groupJobs(group string) string { return k.p + "groups:jobs:" + group }
 func (k *keys) status(s domain.ScheduleStatus) string {
 	if int(s) < len(k.statusKeys) {
 		return k.statusKeys[s]

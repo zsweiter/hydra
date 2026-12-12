@@ -3,6 +3,7 @@ package scheduler
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -116,7 +117,12 @@ func benchFire(b *testing.B, n int, outbox bool) {
 		}
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); s.Run(runCtx) }()
+		go func() {
+			defer close(done)
+			if err := s.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				b.Error(err)
+			}
+		}()
 		for delivered.Load() < int64(n) {
 			time.Sleep(time.Millisecond)
 		}
@@ -309,7 +315,9 @@ func TestFire_NoOutboxStopsRetryingCancelled(t *testing.T) {
 		s.SetDirect(func(domain.QueueName) DirectFunc {
 			return func(_ context.Context, jobs []*domain.Job) []error {
 				if attempts.Add(1) == 1 {
-					store.UpdateScheduleStatus(ctx, "s", domain.ScheduleCancelled)
+					if err := store.UpdateScheduleStatus(ctx, "s", domain.ScheduleCancelled); err != nil {
+						t.Error(err)
+					}
 				}
 				return []error{fmt.Errorf("broker down")}
 			}

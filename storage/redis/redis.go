@@ -22,6 +22,8 @@
 //   - ZSET P:schedules:changed       — active schedules (score = updatedAt), for syncs
 //   - ZSET P:schedules:status:{s}    — finished/cancelled/archived history (score = updatedAt)
 //   - ZSET P:schedule:{id}:jobs      — jobs of a schedule (score = createdAt)
+//   - ZSET P:groups:schedules:{g}   — schedule IDs of group g (score 0, paged by ID)
+//   - ZSET P:groups:jobs:{g}        — job IDs of group g (score = createdAt)
 //   - ZSET P:instances               — live instances (score = heartbeat expiry)
 //   - HASH P:dlq:{id}                — dead letter entry
 //   - SET  P:dlq:index               — dead letter IDs
@@ -68,7 +70,7 @@ type Storage struct {
 var (
 	_ storage.Storage               = (*Storage)(nil)
 	_ storage.LightScheduleLoader   = (*Storage)(nil)
-	_ storage.ScheduleBatchDeleter  = (*Storage)(nil)
+	_ storage.ScheduleBatchRemover  = (*Storage)(nil)
 	_ storage.PendingJobDataUpdater = (*Storage)(nil)
 	_ storage.RunningJobInterrupter = (*Storage)(nil)
 )

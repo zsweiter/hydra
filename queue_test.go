@@ -37,7 +37,7 @@ func TestSubmitAndProcessJob(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	if err := q.Submit(ctx, "emails", Job{
 		Name: "test-email",
@@ -79,7 +79,7 @@ func TestSubmitAndRetryOnFailure(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	if err := q.Submit(ctx, "retry-queue", Job{
 		Name: "retry-job",
@@ -121,7 +121,7 @@ func TestScheduleInterval(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	schedule := NewJobSchedule("", "every-100ms", []byte("tick"),
 		IntervalRule(100*time.Millisecond),
@@ -159,13 +159,15 @@ func TestPauseResumeSchedule(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	schedule := NewJobSchedule("sched-1", "every-50ms", []byte("tick"),
 		IntervalRule(50*time.Millisecond),
 	)
 
-	q.UpsertSchedule(ctx, "pausable", schedule)
+	if err := q.UpsertSchedule(ctx, "pausable", schedule); err != nil {
+		t.Fatal(err)
+	}
 
 	time.Sleep(100 * time.Millisecond)
 	countBefore := count.Load()
@@ -175,7 +177,9 @@ func TestPauseResumeSchedule(t *testing.T) {
 
 	// Small extra wait to avoid racing with the next tick
 	time.Sleep(60 * time.Millisecond)
-	q.PauseSchedule(ctx, "pausable", "sched-1")
+	if err := q.PauseSchedule(ctx, "pausable", "sched-1"); err != nil {
+		t.Fatal(err)
+	}
 	afterPause := count.Load()
 
 	// Wait long enough that another tick would have fired if
@@ -187,7 +191,9 @@ func TestPauseResumeSchedule(t *testing.T) {
 		t.Fatalf("expected no new jobs after pause, before=%d after=%d", afterPause, countAfterWait)
 	}
 
-	q.ResumeSchedule(ctx, "pausable", "sched-1")
+	if err := q.ResumeSchedule(ctx, "pausable", "sched-1"); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(150 * time.Millisecond)
 
 	if n := count.Load(); n <= countAfterWait {
@@ -216,14 +222,16 @@ func TestQueuePauseResume(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	// Submit some jobs
 	for range 5 {
-		q.Submit(ctx, "slow", Job{
+		if err := q.Submit(ctx, "slow", Job{
 			Name: "job",
 			Data: []byte("data"),
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	time.Sleep(500 * time.Millisecond)
@@ -232,14 +240,18 @@ func TestQueuePauseResume(t *testing.T) {
 	}
 
 	// Pause queue
-	q.Pause(ctx, "slow")
+	if err := q.Pause(ctx, "slow"); err != nil {
+		t.Fatal(err)
+	}
 	beforePause := count.Load()
 
 	for range 5 {
-		q.Submit(ctx, "slow", Job{
+		if err := q.Submit(ctx, "slow", Job{
 			Name: "job",
 			Data: []byte("data"),
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	time.Sleep(500 * time.Millisecond)
@@ -248,7 +260,9 @@ func TestQueuePauseResume(t *testing.T) {
 	}
 
 	// Resume
-	q.Resume(ctx, "slow")
+	if err := q.Resume(ctx, "slow"); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(500 * time.Millisecond)
 
 	if n := count.Load(); n <= beforePause {
@@ -256,7 +270,7 @@ func TestQueuePauseResume(t *testing.T) {
 	}
 }
 
-func TestRemoveSchedule(t *testing.T) {
+func TestCancelSchedule(t *testing.T) {
 	q := New(Config{
 		MinWorkers: 1,
 		MaxWorkers: 2,
@@ -277,13 +291,15 @@ func TestRemoveSchedule(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	schedule := NewJobSchedule("rm-sched", "every-50ms", []byte("tick"),
 		IntervalRule(50*time.Millisecond),
 	)
 
-	q.UpsertSchedule(ctx, "rm-test", schedule)
+	if err := q.UpsertSchedule(ctx, "rm-test", schedule); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(100 * time.Millisecond)
 
 	if count.Load() == 0 {
@@ -293,7 +309,9 @@ func TestRemoveSchedule(t *testing.T) {
 	// Wait for a known state before removing
 	time.Sleep(60 * time.Millisecond)
 	countBeforeRemove := count.Load()
-	q.RemoveSchedule(ctx, "rm-test", "rm-sched")
+	if err := q.CancelSchedule(ctx, "rm-test", "rm-sched"); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(200 * time.Millisecond)
 
 	if n := count.Load(); n != countBeforeRemove {
@@ -328,11 +346,17 @@ func TestMultipleQueues(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
-	q.Submit(ctx, "emails", Job{Name: "email-1", Data: []byte("e1")})
-	q.Submit(ctx, "emails", Job{Name: "email-2", Data: []byte("e2")})
-	q.Submit(ctx, "reports", Job{Name: "report-1", Data: []byte("r1")})
+	if err := q.Submit(ctx, "emails", Job{Name: "email-1", Data: []byte("e1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Submit(ctx, "emails", Job{Name: "email-2", Data: []byte("e2")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Submit(ctx, "reports", Job{Name: "report-1", Data: []byte("r1")}); err != nil {
+		t.Fatal(err)
+	}
 
 	time.Sleep(500 * time.Millisecond)
 
@@ -363,10 +387,12 @@ func TestStats(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	for range 3 {
-		q.Submit(ctx, "stats-q", Job{Name: "job", Data: []byte("data")})
+		if err := q.Submit(ctx, "stats-q", Job{Name: "job", Data: []byte("data")}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	time.Sleep(200 * time.Millisecond)
@@ -406,7 +432,7 @@ func TestJobProcessedAfterIdlePeriod(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
 	time.Sleep(200 * time.Millisecond)
 
@@ -445,9 +471,11 @@ func TestLongJobKeepsLease(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 
-	q.Submit(ctx, "slow", NewJob("", "slow", nil, nil))
+	if err := q.Submit(ctx, "slow", NewJob("", "slow", nil, nil)); err != nil {
+		t.Fatal(err)
+	}
 	<-done
 	time.Sleep(100 * time.Millisecond)
 

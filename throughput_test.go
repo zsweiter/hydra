@@ -37,16 +37,20 @@ func BenchmarkThroughputJobs(b *testing.B) {
 				processed.Add(1)
 				return nil
 			})
-			q.Start(ctx)
+			if err := q.Start(ctx); err != nil {
+				b.Fatal(err)
+			}
 
 			b.ResetTimer()
 
 			// Submit N jobs and measure throughput
 			for i := 0; i < b.N; i++ {
-				q.Submit(ctx, "throughput", Job{
+				if err := q.Submit(ctx, "throughput", Job{
 					Name: fmt.Sprintf("job-%d", i),
 					Data: []byte("payload"),
-				})
+				}); err != nil {
+					b.Fatal(err)
+				}
 			}
 
 			// Wait for all to complete
@@ -55,7 +59,7 @@ func BenchmarkThroughputJobs(b *testing.B) {
 			}
 
 			b.StopTimer()
-			q.Stop(ctx)
+			stopQueue(b, ctx, q)
 
 			elapsed := time.Duration(b.Elapsed().Nanoseconds())
 			if elapsed > 0 {
@@ -96,14 +100,18 @@ func BenchmarkThroughputSchedule(b *testing.B) {
 				processed.Add(1)
 				return nil
 			})
-			q.Start(ctx)
+			if err := q.Start(ctx); err != nil {
+				b.Fatal(err)
+			}
 
 			// Create schedules with very fast interval
 			for i := range s.nSchedules {
 				sch := NewJobSchedule(fmt.Sprintf("tp-sched-%d", i), fmt.Sprintf("tp-%d", i), []byte("tp"),
 					IntervalRule(time.Millisecond),
 				)
-				q.UpsertSchedule(ctx, "sched-tp", sch)
+				if err := q.UpsertSchedule(ctx, "sched-tp", sch); err != nil {
+					b.Fatal(err)
+				}
 			}
 
 			b.ResetTimer()
@@ -118,9 +126,11 @@ func BenchmarkThroughputSchedule(b *testing.B) {
 
 			// Clean up schedules
 			for i := range s.nSchedules {
-				q.RemoveSchedule(ctx, "sched-tp", fmt.Sprintf("tp-sched-%d", i))
+				if err := q.CancelSchedule(ctx, "sched-tp", fmt.Sprintf("tp-sched-%d", i)); err != nil {
+					b.Fatal(err)
+				}
 			}
-			q.Stop(ctx)
+			stopQueue(b, ctx, q)
 
 			elapsed := time.Duration(b.Elapsed().Nanoseconds())
 			if elapsed > 0 {
@@ -157,14 +167,18 @@ func TestStressReport(t *testing.T) {
 		processedSched.Add(1)
 		return nil
 	})
-	q.Start(ctx)
-	defer q.Stop(ctx)
+	if err := q.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopQueue(t, ctx, q)
 
 	for i := range 5 {
 		sch := NewJobSchedule(fmt.Sprintf("stress-sched-%d", i), "stress", []byte("stress"),
 			IntervalRule(5*time.Millisecond),
 		)
-		q.UpsertSchedule(ctx, "sched", sch)
+		if err := q.UpsertSchedule(ctx, "sched", sch); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -179,10 +193,12 @@ func TestStressReport(t *testing.T) {
 				case <-done:
 					return
 				default:
-					q.Submit(ctx, "direct", Job{
+					if err := q.Submit(ctx, "direct", Job{
 						Name: fmt.Sprintf("direct-%d", id),
 						Data: []byte("stress"),
-					})
+					}); err != nil {
+						t.Error(err)
+					}
 					submittedDirect.Add(1)
 				}
 			}

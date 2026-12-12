@@ -6,19 +6,25 @@ use (
 	./cmd/hydra-scheduler
 	./contract/cetest
 	./examples
-	./sdks/go
+	./gateway/client
+	./gateway/http
 	./storage/postgres
 	./storage/redis
 	./storage/sqlite
+	./tests/e2e
 	./tests/fuzz
 )
 
-replace github.com/zsweiter/hydra v0.2.7 => ./
+replace github.com/zsweiter/hydra v0.3.0 => ./
 
-replace github.com/zsweiter/hydra/broker/nats v0.2.7 => ./broker/nats
+replace github.com/zsweiter/hydra/broker/nats v0.3.0 => ./broker/nats
 
-replace github.com/zsweiter/hydra/storage/sqlite v0.2.7 => ./storage/sqlite
+replace github.com/zsweiter/hydra/storage/sqlite v0.3.0 => ./storage/sqlite
 
-replace github.com/zsweiter/hydra/storage/redis v0.2.7 => ./storage/redis
+replace github.com/zsweiter/hydra/storage/redis v0.3.0 => ./storage/redis
 
-replace github.com/zsweiter/hydra/storage/postgres v0.2.7 => ./storage/postgres
+replace github.com/zsweiter/hydra/storage/postgres v0.3.0 => ./storage/postgres
+
+replace github.com/zsweiter/hydra/gateway/http v0.3.0 => ./gateway/http
+
+replace github.com/zsweiter/hydra/gateway/client v0.3.0 => ./gateway/client

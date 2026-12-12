@@ -27,6 +27,12 @@ import (
 //
 // When ctx ends, no new message is taken, and those already
 // received are still processed for up to DrainTimeout.
+//
+// Messages of one key apply in order, and messages of different
+// keys in parallel. A message h reports as a barrier (see
+// Barrierer) applies after every message published before it in
+// its stream was processed, by this instance or another, or
+// after BarrierTimeout.
 func Consume(ctx context.Context, js jetstream.JetStream, cfg Config, h Handler) error {
 	cfg.defaults()
 	if len(cfg.Streams) == 0 {
@@ -45,6 +51,7 @@ func Consume(ctx context.Context, js jetstream.JetStream, cfg Config, h Handler)
 	// slot's goroutine starts with its first message and ends
 	// after IdleTimeout without any; at most one runs per slot.
 	var workers sync.WaitGroup
+	bar := newBarrier(h, cfg)
 	slots := make([]*slot, cfg.Workers)
 	for i := range slots {
 		slots[i] = &slot{queue: make(chan jetstream.Msg, cfg.Batch)}
@@ -68,10 +75,15 @@ func Consume(ctx context.Context, js jetstream.JetStream, cfg Config, h Handler)
 			go func() {
 				defer workers.Done()
 				defer cfg.Health.addWorker(-1)
-				s.work(work, cfg, h)
+				s.work(work, cfg, h, bar)
 			}()
 		})
 	}
+
+	// Stopped once the consumers drained, before the slots
+	// close: the messages it still holds are delivered again.
+	bar.start(dispatch)
+	defer bar.close()
 
 	for _, name := range cfg.Streams {
 		cfg.Health.set(name, false)
@@ -85,7 +97,7 @@ func Consume(ctx context.Context, js jetstream.JetStream, cfg Config, h Handler)
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for _, name := range cfg.Streams {
-		c, err := startStream(streamCtx, js, name, cfg, dispatch, nil)
+		c, err := startStream(streamCtx, js, name, cfg, dispatch, bar, nil)
 		if err != nil {
 			return err
 		}
@@ -109,6 +121,7 @@ type consumption struct {
 	name     string
 	cfg      Config
 	dispatch func(jetstream.Msg)
+	bar      *barrier
 	log      logger.Logger
 
 	cc      jetstream.ConsumeContext
@@ -126,7 +139,7 @@ type consumption struct {
 // is new; a consumer lost from the same stream resumes from
 // when it was last known to exist, and what it redelivers is
 // ignored as already applied.
-func startStream(ctx context.Context, js jetstream.JetStream, name string, cfg Config, dispatch func(jetstream.Msg), prev *consumption) (*consumption, error) {
+func startStream(ctx context.Context, js jetstream.JetStream, name string, cfg Config, dispatch func(jetstream.Msg), bar *barrier, prev *consumption) (*consumption, error) {
 	log := cfg.Logger.With(logger.Fields{"stream": name, "consumer": cfg.Consumer})
 
 	stream, err := waitForStream(ctx, js, name, log)
@@ -178,8 +191,9 @@ func startStream(ctx context.Context, js jetstream.JetStream, name string, cfg C
 		return nil, fmt.Errorf("stream %s, consumer %s: %w", name, cfg.Consumer, err)
 	}
 
+	bar.consuming(name, stream, cons, filters)
 	c := &consumption{
-		js: js, name: name, cfg: cfg, dispatch: dispatch, log: log,
+		js: js, name: name, cfg: cfg, dispatch: dispatch, bar: bar, log: log,
 		created: created, seen: time.Now(), check: make(chan struct{}, 1),
 	}
 	c.cc, err = cons.Consume(dispatch, jetstream.ConsumeErrHandler(c.onError))
@@ -229,7 +243,7 @@ func supervise(ctx context.Context, c *consumption) {
 		c.log.Warn("consumer lost, creating it again", logger.Fields{"error": err.Error()})
 
 		for delay := 500 * time.Millisecond; ; delay = min(delay*2, 10*time.Second) {
-			next, err := startStream(ctx, c.js, c.name, c.cfg, c.dispatch, c)
+			next, err := startStream(ctx, c.js, c.name, c.cfg, c.dispatch, c.bar, c)
 			if err == nil {
 				c.cfg.Health.restarts.Add(1)
 				c = next
@@ -299,10 +313,11 @@ func (s *slot) start(spawn func()) {
 
 // work processes the messages of the slot in batches: it waits
 // for one, takes whatever else is waiting up to Batch, hands
-// them to h together and acknowledges each by its result. It
+// them to h together and acknowledges each by its result. A
+// message bar holds is left out, to be delivered again. It
 // returns when the queue is closed, or after IdleTimeout
 // without messages.
-func (s *slot) work(ctx context.Context, cfg Config, h Handler) {
+func (s *slot) work(ctx context.Context, cfg Config, h Handler, bar *barrier) {
 	batch := make([]jetstream.Msg, 0, cfg.Batch)
 	valid := make([]jetstream.Msg, 0, cfg.Batch)
 	msgs := make([]bridge.Message, 0, cfg.Batch)
@@ -348,7 +363,10 @@ func (s *slot) work(ctx context.Context, cfg Config, h Handler) {
 			msg, err := toMessage(m)
 			if err != nil {
 				cfg.Logger.Error(fmt.Errorf("read message metadata: %w", err))
-				m.NakWithDelay(cfg.RetryDelay)
+				ackLog(cfg.Logger, "nak", m.NakWithDelay(cfg.RetryDelay))
+				continue
+			}
+			if bar.hold(ctx, m, msg) {
 				continue
 			}
 			msgs = append(msgs, msg)
@@ -358,16 +376,21 @@ func (s *slot) work(ctx context.Context, cfg Config, h Handler) {
 		// The handler logs why it discards or retries; this only
 		// records how many are redelivered.
 		retried := 0
-		for i, r := range handleSafely(ctx, h, msgs, cfg.Logger) {
+		var results []bridge.Result
+		if len(msgs) > 0 {
+			results = handleSafely(ctx, h, msgs, cfg.Logger)
+		}
+
+		for i, r := range results {
 			m := valid[i]
 			switch r.Outcome {
 			case bridge.Ack:
-				m.Ack()
+				ackLog(cfg.Logger, "ack", m.Ack())
 			case bridge.Discard:
-				m.Term()
+				ackLog(cfg.Logger, "term", m.Term())
 			default:
 				retried++
-				m.NakWithDelay(cfg.RetryDelay)
+				ackLog(cfg.Logger, "nak", m.NakWithDelay(cfg.RetryDelay))
 			}
 		}
 		if retried > 0 {
@@ -380,6 +403,14 @@ func (s *slot) work(ctx context.Context, cfg Config, h Handler) {
 		clear(valid)
 		clear(msgs)
 		idle.Reset(cfg.IdleTimeout)
+	}
+}
+
+// ackLog records a failed ack, term or nak at debug: the message
+// is only delivered again, and handling it twice is harmless.
+func ackLog(log logger.Logger, what string, err error) {
+	if err != nil {
+		log.Debug(what+" failed", logger.Fields{"error": err.Error()})
 	}
 }
 

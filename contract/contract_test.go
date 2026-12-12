@@ -3,6 +3,7 @@ package contract
 import (
 	"errors"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 )
@@ -181,5 +182,64 @@ func TestParseDataChange(t *testing.T) {
 		if _, err := ParseDefinition(base(rec)); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: err %v, want ErrInvalid", name, err)
 		}
+	}
+}
+
+func TestGroup(t *testing.T) {
+	// A create or replace carries the group.
+	a := attrs(t, event, Definition{ID: "x", Group: "tenant-7", Type: TypeInterval, Rule: "PT1M"})
+	if a[AttrGroup] != "tenant-7" {
+		t.Fatalf("attributes %v", a)
+	}
+	if d, err := ParseDefinition(a); err != nil || d.Group != "tenant-7" || d.ChangesGroup() {
+		t.Fatalf("create in a group: %+v %v", d, err)
+	}
+
+	// A state change with a group and no id changes the group.
+	for _, action := range []string{ActionPause, ActionResume, ActionCancel, ActionDelete} {
+		a := attrs(t, event, Definition{Action: action, Group: "tenant-7"})
+		if _, ok := a[AttrRecID]; ok {
+			t.Fatalf("%s of a group carries %s: %v", action, AttrRecID, a)
+		}
+		d, err := ParseDefinition(a)
+		if err != nil || !d.ChangesGroup() || d.Group != "tenant-7" {
+			t.Fatalf("%s of a group: %+v %v", action, d, err)
+		}
+	}
+
+	rejects := map[string]Definition{
+		"create without id":        {Group: "g", Type: TypeOnce},
+		"put without id":           {Action: ActionPut, Group: "g"},
+		"pause of one, with group": {Action: ActionPause, ID: "x", Group: "g"},
+		"patch with group":         {Action: ActionPatch, ID: "x", Group: "g"},
+		"space":                    {Action: ActionPause, Group: "a b"},
+		"pipe":                     {Action: ActionPause, Group: "a|b"},
+		"control":                  {Action: ActionPause, Group: "a\x01"},
+		"too long":                 {Action: ActionPause, Group: strings.Repeat("g", MaxGroupLen+1)},
+	}
+	for name, d := range rejects {
+		if _, err := d.Attributes(); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: Attributes err = %v, want ErrInvalid", name, err)
+		}
+		a := map[string]string{AttrSpecVersion: SpecVersion, AttrID: "e", AttrSource: "s", AttrType: "t", AttrGroup: d.Group}
+		if d.ID != "" {
+			a[AttrRecID] = d.ID
+		}
+		if d.Action != "" {
+			a[AttrAction] = d.Action
+		}
+		if d.Type != "" {
+			a[AttrRecType] = d.Type
+		}
+		_, err := ParseDefinition(a)
+		var ae *AttrError
+		if !errors.Is(err, ErrInvalid) || !errors.As(err, &ae) {
+			t.Errorf("%s: ParseDefinition err = %v, want an attribute error", name, err)
+		}
+	}
+
+	o, ok, err := ParseOccurrence(map[string]string{AttrSchedule: "x", AttrOccurrence: "2026-11-01T12:00:00Z", AttrGroupOf: "tenant-7"})
+	if !ok || err != nil || o.Group != "tenant-7" {
+		t.Fatalf("occurrence %+v %v %v", o, ok, err)
 	}
 }

@@ -21,9 +21,12 @@ func clearSettings(t *testing.T) {
 			t.Setenv(old, "")
 		}
 	}
-	for _, key := range []string{"STORE", "HYDRA_STORE", "SHUTDOWN_TIMEOUT", "HYDRA_SHUTDOWN_TIMEOUT", "WINDOW", "HYDRA_WINDOW"} {
+
+	for _, key := range append([]string{"STORE", "SHUTDOWN_TIMEOUT", "WINDOW", "GATEWAY_ADDR"}, gatewayOnlyEnv...) {
 		t.Setenv(key, "")
+		t.Setenv(legacyPrefix+key, "")
 	}
+
 	t.Setenv("STORE", "sqlite:x.db")
 }
 

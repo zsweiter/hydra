@@ -134,6 +134,8 @@ func main() {
 	<-sig
 
 	fmt.Println("\n--- Shutting down ---")
-	q.Stop(ctx)
+	if err := q.Stop(ctx); err != nil {
+		log.Print(err)
+	}
 	fmt.Printf("Total jobs processed: %d\n", counter.Load())
 }

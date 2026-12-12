@@ -1,0 +1,2293 @@
+{
+	"openapi": "3.1.0",
+	"info": {
+		"title": "hydra gateway",
+		"version": "0.3.0",
+		"description": "HTTP gateway of hydra: an embedded queue (schedules, data, groups, jobs, dead letters) or hydra-scheduler (definitions by REST or as CloudEvents). Requests authenticate as NATS clients and need the NATS publish permission each operation names. A gateway serves the operations of its capabilities (GET /v1/capabilities); its GET /v1/openapi.json is this description trimmed to them. See docs/GATEWAY.md.",
+		"license": {
+			"name": "MIT",
+			"identifier": "MIT"
+		}
+	},
+	"servers": [
+		{
+			"url": "/",
+			"description": "The gateway's base path; its GET /v1/openapi.json names it."
+		}
+	],
+	"tags": [
+		{
+			"name": "gateway",
+			"description": "Always served."
+		},
+		{
+			"name": "schedules",
+			"description": "Capability `schedules`."
+		},
+		{
+			"name": "schedule_data",
+			"description": "Capability `schedule_data`."
+		},
+		{
+			"name": "groups",
+			"description": "Capability `groups`. An embedded queue's groups are global (`/v1/groups`, x-hydra-groups: global); hydra-scheduler's are per queue (x-hydra-groups: queue)."
+		},
+		{
+			"name": "jobs",
+			"description": "Capability `jobs`: an embedded queue."
+		},
+		{
+			"name": "dead_letters",
+			"description": "Capability `dead_letters`: an embedded queue."
+		},
+		{
+			"name": "events",
+			"description": "Capability `events`: hydra-scheduler."
+		}
+	],
+	"security": [
+		{
+			"basic": []
+		},
+		{
+			"token": []
+		},
+		{
+			"signed": []
+		},
+		{
+			"mtls": []
+		}
+	],
+	"paths": {
+		"/v1/capabilities": {
+			"get": {
+				"tags": ["gateway"],
+				"operationId": "getCapabilities",
+				"summary": "What this gateway serves",
+				"description": "The capabilities of its backend: each enables the operations tagged with its name.",
+				"responses": {
+					"200": {
+						"description": "The capabilities served.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Capabilities"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					}
+				}
+			}
+		},
+		"/v1/ping": {
+			"get": {
+				"tags": ["gateway"],
+				"operationId": "ping",
+				"summary": "Is a gateway here",
+				"description": "Answers `pong` without credentials. A client that knows both the gateway and the broker pings it to choose: a hydra-scheduler takes definitions over HTTP only when its gateway answers.",
+				"responses": {
+					"200": {
+						"description": "A gateway is here.",
+						"content": {
+							"text/plain": {
+								"schema": {
+									"type": "string",
+									"const": "pong"
+								}
+							}
+						}
+					},
+					"405": {
+						"description": "Not GET or HEAD."
+					}
+				},
+				"security": []
+			}
+		},
+		"/v1/openapi.json": {
+			"get": {
+				"tags": ["gateway"],
+				"operationId": "getOpenAPI",
+				"summary": "This description",
+				"description": "This OpenAPI description, trimmed to the operations this gateway serves, with its base path as server.",
+				"responses": {
+					"200": {
+						"description": "The OpenAPI description.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				}
+			],
+			"get": {
+				"tags": ["schedules"],
+				"operationId": "listSchedules",
+				"summary": "List schedules",
+				"description": "Needs publish permission on `$HYDRA.INFO.<queue>`. hydra-scheduler lists a group's only: `group` is required there. Archived revisions are left out unless asked for by status.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/status"
+					},
+					{
+						"$ref": "#/components/parameters/listGroup"
+					},
+					{
+						"$ref": "#/components/parameters/after"
+					},
+					{
+						"$ref": "#/components/parameters/limit"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "A page of schedules.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/SchedulePage"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"put": {
+				"tags": ["schedules"],
+				"operationId": "putSchedule",
+				"summary": "Create or replace a schedule",
+				"description": "Needs publish permission on the definition subject, `schedule.<queue>`. hydra-scheduler: the same definition again changes nothing (`unchanged`), a different one replaces it in a new revision. An embedded queue replaces it in a new revision each time.",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ScheduleSpec"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"201": {
+						"description": "A new schedule: effect registered, revision 1.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"get": {
+				"tags": ["schedules"],
+				"operationId": "getSchedule",
+				"summary": "Read a schedule",
+				"description": "Needs publish permission on `$HYDRA.INFO.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "The schedule.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Schedule"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"delete": {
+				"tags": ["schedules"],
+				"operationId": "deleteSchedule",
+				"summary": "Delete a schedule",
+				"description": "Deletes it for good, with its archived revisions. Needs publish permission on `schedule.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}/pause": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"post": {
+				"tags": ["schedules"],
+				"operationId": "pauseSchedule",
+				"summary": "Pause a schedule",
+				"description": "Stops firing until resumed. Needs publish permission on `schedule.<queue>`. Repeated, it changes nothing (`unchanged`).",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}/resume": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"post": {
+				"tags": ["schedules"],
+				"operationId": "resumeSchedule",
+				"summary": "Resume a schedule",
+				"description": "Continues from the next occurrence after now; those due while paused are skipped. Needs publish permission on `schedule.<queue>`. Repeated, it changes nothing (`unchanged`).",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}/cancel": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"post": {
+				"tags": ["schedules"],
+				"operationId": "cancelSchedule",
+				"summary": "Cancel a schedule",
+				"description": "Stops it for good, kept as history. Needs publish permission on `schedule.<queue>`. Repeated, it changes nothing (`unchanged`).",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}/data": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"put": {
+				"tags": ["schedule_data"],
+				"operationId": "putScheduleData",
+				"summary": "Replace a schedule's data",
+				"description": "The body, of its `Content-Type`, becomes the data of the next occurrences, in a new revision; rule, progress and state are kept.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/apply"
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"*/*": {
+							"schema": {}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"patch": {
+				"tags": ["schedule_data"],
+				"operationId": "patchScheduleData",
+				"summary": "Merge into a schedule's data",
+				"description": "Merges a JSON Merge Patch (RFC 7386) into the data, which must be JSON.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/apply"
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/merge-patch+json": {
+							"schema": {}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/schedules/{id}/rollback": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"post": {
+				"tags": ["schedule_data"],
+				"operationId": "rollbackScheduleData",
+				"summary": "Restore an earlier data",
+				"description": "Restores the data of a revision, by default the previous one, in a new revision. A revision past the retention is not found.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/apply"
+					}
+				],
+				"requestBody": {
+					"required": false,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"revision": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "The revision restored; 0 or absent: the one before the current."
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/groups/{group}": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "global",
+			"get": {
+				"tags": ["groups"],
+				"operationId": "GroupStats",
+				"summary": "Count a group by status",
+				"description": "Counts its schedules (and an embedded queue's jobs) by status. Needs publish permission on `$HYDRA.GROUPINFO.<group>`.",
+				"responses": {
+					"200": {
+						"description": "The counts.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/GroupStats"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"delete": {
+				"tags": ["groups"],
+				"operationId": "DeleteGroup",
+				"summary": "Delete a group's schedules",
+				"description": "Needs publish permission on `$HYDRA.GROUP.<group>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/groups/{group}/pause": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "global",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "PauseGroup",
+				"summary": "Pause a group",
+				"description": "Changes every schedule of the group; `changed` says how many. Needs publish permission on `$HYDRA.GROUP.<group>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/groups/{group}/resume": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "global",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "ResumeGroup",
+				"summary": "Resume a group",
+				"description": "Resumes the schedules the group paused, not those paused one by one. Needs publish permission on `$HYDRA.GROUP.<group>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/groups/{group}/cancel": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "global",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "CancelGroup",
+				"summary": "Cancel a group",
+				"description": "Changes every schedule of the group; `changed` says how many. Needs publish permission on `$HYDRA.GROUP.<group>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/groups/{group}/members": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "global",
+			"get": {
+				"tags": ["groups"],
+				"operationId": "GroupMembers",
+				"summary": "List a group's schedules",
+				"description": "Their ids. Needs publish permission on `$HYDRA.GROUPINFO.<group>`.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/status"
+					},
+					{
+						"$ref": "#/components/parameters/after"
+					},
+					{
+						"$ref": "#/components/parameters/limit"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "A page of schedule ids.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/StringPage"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/groups/{group}": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "queue",
+			"get": {
+				"tags": ["groups"],
+				"operationId": "queueGroupStats",
+				"summary": "Count a group by status",
+				"description": "Counts its schedules (and an embedded queue's jobs) by status. Needs publish permission on `$HYDRA.INFO.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "The counts.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/GroupStats"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"delete": {
+				"tags": ["groups"],
+				"operationId": "queueDeleteGroup",
+				"summary": "Delete a group's schedules",
+				"description": "Needs publish permission on `schedule.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/groups/{group}/pause": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "queue",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "queuePauseGroup",
+				"summary": "Pause a group",
+				"description": "Changes every schedule of the group; `changed` says how many. Needs publish permission on `schedule.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/groups/{group}/resume": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "queue",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "queueResumeGroup",
+				"summary": "Resume a group",
+				"description": "Resumes the schedules the group paused, not those paused one by one. Needs publish permission on `schedule.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/groups/{group}/cancel": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "queue",
+			"post": {
+				"tags": ["groups"],
+				"operationId": "queueCancelGroup",
+				"summary": "Cancel a group",
+				"description": "Changes every schedule of the group; `changed` says how many. Needs publish permission on `schedule.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "Done: what the change did.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/groups/{group}/members": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/group"
+				}
+			],
+			"x-hydra-groups": "queue",
+			"get": {
+				"tags": ["groups"],
+				"operationId": "queueGroupMembers",
+				"summary": "List a group's schedules",
+				"description": "Their ids. Needs publish permission on `$HYDRA.INFO.<queue>`.",
+				"parameters": [
+					{
+						"$ref": "#/components/parameters/status"
+					},
+					{
+						"$ref": "#/components/parameters/after"
+					},
+					{
+						"$ref": "#/components/parameters/limit"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "A page of schedule ids.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/StringPage"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/jobs": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				}
+			],
+			"post": {
+				"tags": ["jobs"],
+				"operationId": "submitJob",
+				"summary": "Submit a job",
+				"description": "Needs publish permission on `$HYDRA.JOB.<queue>`. The gateway names the job.",
+				"parameters": [
+					{
+						"name": "Idempotency-Key",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "Used when the body has no `idempotency_key`."
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/JobSpec"
+							}
+						}
+					}
+				},
+				"responses": {
+					"201": {
+						"description": "The job submitted.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Job"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			},
+			"get": {
+				"tags": ["jobs"],
+				"operationId": "listJobs",
+				"summary": "List a schedule's or a group's jobs",
+				"description": "Newest first. One of `schedule` and `group` is required. Needs publish permission on `$HYDRA.JOB.<queue>`.",
+				"parameters": [
+					{
+						"name": "schedule",
+						"in": "query",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "group",
+						"in": "query",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "status",
+						"in": "query",
+						"schema": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"enum": [
+									"pending",
+									"processing",
+									"completed",
+									"failed",
+									"dead_letter"
+								]
+							}
+						},
+						"style": "form",
+						"explode": true
+					},
+					{
+						"name": "before",
+						"in": "query",
+						"schema": {
+							"type": "string",
+							"format": "date-time"
+						},
+						"description": "Jobs created before this time: the `created_at` of the last of the previous page."
+					},
+					{
+						"$ref": "#/components/parameters/limit"
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "The jobs.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/JobList"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/jobs/{id}": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"delete": {
+				"tags": ["jobs"],
+				"operationId": "deleteJob",
+				"summary": "Delete a pending job",
+				"description": "Only a job not started: 409 once processing or completed. Needs publish permission on `$HYDRA.JOB.<queue>`.",
+				"responses": {
+					"204": {
+						"description": "Deleted."
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/dead-letters": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				}
+			],
+			"get": {
+				"tags": ["dead_letters"],
+				"operationId": "listDeadLetters",
+				"summary": "List dead letters",
+				"description": "Needs publish permission on `$HYDRA.DLQ.<queue>`.",
+				"responses": {
+					"200": {
+						"description": "The dead letters.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/DeadLetterList"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/dead-letters/{id}/requeue": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				},
+				{
+					"$ref": "#/components/parameters/id"
+				}
+			],
+			"post": {
+				"tags": ["dead_letters"],
+				"operationId": "requeueDeadLetter",
+				"summary": "Requeue a dead letter",
+				"description": "Needs publish permission on `$HYDRA.DLQ.<queue>`.",
+				"responses": {
+					"204": {
+						"description": "Requeued."
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		},
+		"/v1/queues/{queue}/events": {
+			"parameters": [
+				{
+					"$ref": "#/components/parameters/queue"
+				}
+			],
+			"post": {
+				"tags": ["events"],
+				"operationId": "sendEvents",
+				"summary": "Send definitions as CloudEvents",
+				"description": "hydra-scheduler only. Definitions exactly as a producer publishes them on `schedule.<queue>` (see docs/CONTRACT.md), in binary mode (`ce-*` headers, the body is the data; every attribute and extension is a `ce-` header, only the main ones are listed), structured mode or a batch of at most 1000. A batch is answered with one result per event, in order. Needs publish permission on `schedule.<queue>`.",
+				"parameters": [
+					{
+						"name": "ce-specversion",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "Binary mode: 1.0."
+					},
+					{
+						"name": "ce-id",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "Binary mode: the event id."
+					},
+					{
+						"name": "ce-source",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "Binary mode."
+					},
+					{
+						"name": "ce-type",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "Binary mode."
+					},
+					{
+						"name": "ce-recurrenceid",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "The schedule id."
+					},
+					{
+						"name": "ce-recurrencetype",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "cron, rrule, interval or once."
+					},
+					{
+						"name": "ce-recurrencerule",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "The rule."
+					},
+					{
+						"name": "ce-recurrenceaction",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "create (default), replace, pause, resume, cancel, delete, put, patch or rollback."
+					},
+					{
+						"name": "ce-recurrencegroup",
+						"in": "header",
+						"schema": {
+							"type": "string"
+						},
+						"description": "The group."
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/cloudevents+json": {
+							"schema": {
+								"$ref": "#/components/schemas/CloudEvent"
+							}
+						},
+						"application/cloudevents-batch+json": {
+							"schema": {
+								"type": "array",
+								"minItems": 1,
+								"maxItems": 1000,
+								"items": {
+									"$ref": "#/components/schemas/CloudEvent"
+								}
+							}
+						},
+						"*/*": {
+							"schema": {
+								"description": "Binary mode: the data, of its Content-Type."
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "One event: its outcome. A batch: one result per event.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"oneOf": [
+										{
+											"$ref": "#/components/schemas/Outcome"
+										},
+										{
+											"$ref": "#/components/schemas/EventResults"
+										}
+									]
+								}
+							}
+						}
+					},
+					"201": {
+						"description": "One event made a new schedule.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Outcome"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/Invalid"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/Unavailable"
+					}
+				}
+			}
+		}
+	},
+	"components": {
+		"schemas": {
+			"Capabilities": {
+				"type": "object",
+				"required": ["capabilities"],
+				"properties": {
+					"capabilities": {
+						"type": "array",
+						"items": {
+							"type": "string",
+							"enum": [
+								"schedules",
+								"schedule_data",
+								"groups",
+								"jobs",
+								"dead_letters",
+								"events"
+							]
+						}
+					}
+				}
+			},
+			"Rule": {
+				"type": "object",
+				"required": ["type", "expression"],
+				"additionalProperties": false,
+				"properties": {
+					"type": {
+						"type": "string",
+						"enum": ["cron", "rrule", "interval", "once"]
+					},
+					"expression": {
+						"type": "string",
+						"description": "A cron expression, an RRULE, an ISO 8601 duration (interval), or for once an RFC 3339 time or an ISO 8601 duration from now."
+					},
+					"timezone": {
+						"type": "string",
+						"description": "IANA zone, e.g. America/Santiago."
+					},
+					"start": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"end": {
+						"type": "string",
+						"format": "date-time"
+					}
+				}
+			},
+			"ScheduleSpec": {
+				"type": "object",
+				"required": ["rule"],
+				"additionalProperties": false,
+				"properties": {
+					"rule": {
+						"$ref": "#/components/schemas/Rule"
+					},
+					"data": {
+						"description": "The payload of every occurrence, any JSON value. At most one of data and data_base64."
+					},
+					"data_base64": {
+						"type": "string",
+						"contentEncoding": "base64",
+						"description": "The payload as bytes."
+					},
+					"content_type": {
+						"type": "string",
+						"description": "Of the data; application/json for data by default."
+					},
+					"group": {
+						"type": "string"
+					},
+					"misfire": {
+						"type": "string",
+						"enum": ["skip", "run_once", "catch_up"]
+					},
+					"priority": {
+						"type": "integer"
+					},
+					"max_jobs": {
+						"type": "integer",
+						"minimum": 0,
+						"description": "Occurrences at most; 0: unlimited."
+					},
+					"name": {
+						"type": "string",
+						"description": "An embedded queue only."
+					},
+					"metadata": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						},
+						"description": "An embedded queue only."
+					},
+					"type": {
+						"type": "string",
+						"description": "hydra-scheduler only: the occurrences' CloudEvents type (default: the queue)."
+					},
+					"source": {
+						"type": "string",
+						"description": "hydra-scheduler only: the occurrences' CloudEvents source."
+					},
+					"target": {
+						"type": "string",
+						"description": "hydra-scheduler only: the subject occurrences go to (default: the queue)."
+					},
+					"offset": {
+						"type": "string",
+						"description": "ISO 8601 duration each occurrence is moved; negative fires early."
+					},
+					"jitter": {
+						"type": "string",
+						"description": "hydra-scheduler only: ISO 8601 duration of random delay."
+					}
+				}
+			},
+			"Outcome": {
+				"type": "object",
+				"required": ["effect"],
+				"properties": {
+					"effect": {
+						"type": "string",
+						"enum": [
+							"registered",
+							"unchanged",
+							"paused",
+							"resumed",
+							"cancelled",
+							"deleted",
+							"data_changed",
+							"group_changed"
+						]
+					},
+					"revision": {
+						"type": "integer"
+					},
+					"changed": {
+						"type": "integer",
+						"description": "Schedules a group change changed."
+					},
+					"warning": {
+						"type": "string",
+						"description": "What a change left out, e.g. members of a group it could not change."
+					}
+				}
+			},
+			"Schedule": {
+				"type": "object",
+				"required": [
+					"id",
+					"queue",
+					"status",
+					"rule",
+					"misfire",
+					"occurrences",
+					"revision",
+					"created_at",
+					"updated_at"
+				],
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"queue": {
+						"type": "string"
+					},
+					"name": {
+						"type": "string"
+					},
+					"group": {
+						"type": "string"
+					},
+					"status": {
+						"type": "string",
+						"description": "active, paused, finished, cancelled or archived."
+					},
+					"rule": {
+						"$ref": "#/components/schemas/Rule"
+					},
+					"offset": {
+						"type": "string"
+					},
+					"misfire": {
+						"type": "string"
+					},
+					"priority": {
+						"type": "integer"
+					},
+					"max_jobs": {
+						"type": "integer"
+					},
+					"occurrences": {
+						"type": "integer"
+					},
+					"next_run_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"last_run_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"revision": {
+						"type": "integer"
+					},
+					"previous": {
+						"type": "string",
+						"description": "The archived revision this one replaced."
+					},
+					"trace_id": {
+						"type": "string"
+					},
+					"target": {
+						"type": "string"
+					},
+					"lifecycle": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						},
+						"description": "Trace ids of its pauses, resumes and cancellation."
+					},
+					"metadata": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						}
+					},
+					"version": {
+						"type": "integer"
+					},
+					"created_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"updated_at": {
+						"type": "string",
+						"format": "date-time"
+					}
+				}
+			},
+			"SchedulePage": {
+				"type": "object",
+				"required": ["items"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/Schedule"
+						}
+					},
+					"next": {
+						"type": "string",
+						"description": "The `after` of the next page; absent on the last."
+					}
+				}
+			},
+			"StringPage": {
+				"type": "object",
+				"required": ["items"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						}
+					},
+					"next": {
+						"type": "string",
+						"description": "The `after` of the next page; absent on the last."
+					}
+				}
+			},
+			"GroupStats": {
+				"type": "object",
+				"required": ["group", "schedules"],
+				"properties": {
+					"group": {
+						"type": "string"
+					},
+					"queue": {
+						"type": "string"
+					},
+					"schedules": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "integer"
+						},
+						"description": "Schedules by status."
+					},
+					"jobs": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "integer"
+						},
+						"description": "An embedded queue: jobs by status."
+					}
+				}
+			},
+			"JobSpec": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"name": {
+						"type": "string"
+					},
+					"data": {
+						"description": "Any JSON value."
+					},
+					"data_base64": {
+						"type": "string",
+						"contentEncoding": "base64"
+					},
+					"metadata": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						}
+					},
+					"run_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"priority": {
+						"type": "integer"
+					},
+					"max_attempts": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"group": {
+						"type": "string"
+					},
+					"idempotency_key": {
+						"type": "string"
+					}
+				}
+			},
+			"Job": {
+				"type": "object",
+				"required": [
+					"id",
+					"queue",
+					"status",
+					"attempts",
+					"run_at",
+					"created_at",
+					"updated_at"
+				],
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"queue": {
+						"type": "string"
+					},
+					"name": {
+						"type": "string"
+					},
+					"group": {
+						"type": "string"
+					},
+					"schedule_id": {
+						"type": "string"
+					},
+					"status": {
+						"type": "string"
+					},
+					"attempts": {
+						"type": "integer"
+					},
+					"max_attempts": {
+						"type": "integer",
+						"description": "Absent on submit: the queue's default."
+					},
+					"priority": {
+						"type": "integer"
+					},
+					"run_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"metadata": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "string"
+						}
+					},
+					"created_at": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"updated_at": {
+						"type": "string",
+						"format": "date-time"
+					}
+				}
+			},
+			"JobList": {
+				"type": "object",
+				"required": ["items"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/Job"
+						}
+					}
+				}
+			},
+			"DeadLetter": {
+				"type": "object",
+				"required": ["id", "queue", "error", "attempts", "failed_at"],
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"queue": {
+						"type": "string"
+					},
+					"error": {
+						"type": "string"
+					},
+					"attempts": {
+						"type": "integer"
+					},
+					"failed_at": {
+						"type": "string",
+						"format": "date-time"
+					}
+				}
+			},
+			"DeadLetterList": {
+				"type": "object",
+				"required": ["items"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/DeadLetter"
+						}
+					}
+				}
+			},
+			"CloudEvent": {
+				"type": "object",
+				"required": ["specversion", "id", "source", "type"],
+				"description": "A CloudEvent in structured JSON: its attributes and extensions (strings, numbers or booleans), and data or data_base64.",
+				"properties": {
+					"specversion": {
+						"type": "string",
+						"const": "1.0"
+					},
+					"id": {
+						"type": "string"
+					},
+					"source": {
+						"type": "string"
+					},
+					"type": {
+						"type": "string"
+					},
+					"datacontenttype": {
+						"type": "string"
+					},
+					"data": {},
+					"data_base64": {
+						"type": "string",
+						"contentEncoding": "base64"
+					}
+				},
+				"additionalProperties": {
+					"type": ["string", "number", "boolean"]
+				}
+			},
+			"EventResult": {
+				"type": "object",
+				"required": ["status"],
+				"properties": {
+					"status": {
+						"type": "integer",
+						"description": "The status the event alone would have had: 200, or the error's."
+					},
+					"effect": {
+						"type": "string"
+					},
+					"revision": {
+						"type": "integer"
+					},
+					"changed": {
+						"type": "integer"
+					},
+					"warning": {
+						"type": "string"
+					},
+					"error": {
+						"type": "string"
+					},
+					"code": {
+						"type": "string"
+					},
+					"field": {
+						"type": "string"
+					}
+				}
+			},
+			"EventResults": {
+				"type": "object",
+				"required": ["results"],
+				"properties": {
+					"results": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/EventResult"
+						}
+					}
+				}
+			},
+			"Error": {
+				"type": "object",
+				"required": ["error", "code"],
+				"properties": {
+					"error": {
+						"type": "string"
+					},
+					"code": {
+						"type": "string",
+						"enum": [
+							"invalid",
+							"unauthorized",
+							"forbidden",
+							"not_found",
+							"conflict",
+							"stale",
+							"unsupported",
+							"unavailable",
+							"internal"
+						]
+					},
+					"field": {
+						"type": "string",
+						"description": "The field, parameter or CloudEvents attribute at fault."
+					}
+				}
+			}
+		},
+		"responses": {
+			"Invalid": {
+				"description": "Invalid: `field` names what is at fault.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				}
+			},
+			"Unauthorized": {
+				"description": "Not authenticated; the reason is logged, not answered.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				},
+				"headers": {
+					"WWW-Authenticate": {
+						"schema": {
+							"type": "string"
+						}
+					}
+				}
+			},
+			"Forbidden": {
+				"description": "No publish permission on the subject of what was asked.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				}
+			},
+			"NotFound": {
+				"description": "No such schedule, revision, job or dead letter.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				}
+			},
+			"Conflict": {
+				"description": "`conflict`: a create of a live schedule, an ended schedule, a job running; `stale`: a newer change was stored first.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				}
+			},
+			"Unavailable": {
+				"description": "The store or the queue is unavailable.",
+				"content": {
+					"application/json": {
+						"schema": {
+							"$ref": "#/components/schemas/Error"
+						}
+					}
+				},
+				"headers": {
+					"Retry-After": {
+						"schema": {
+							"type": "integer"
+						},
+						"description": "Seconds."
+					}
+				}
+			}
+		},
+		"parameters": {
+			"queue": {
+				"name": "queue",
+				"in": "path",
+				"required": true,
+				"description": "The queue; in hydra-scheduler, the subject occurrences go to. A literal NATS subject: no wildcards, whitespace or empty tokens.",
+				"schema": {
+					"type": "string"
+				}
+			},
+			"id": {
+				"name": "id",
+				"in": "path",
+				"required": true,
+				"description": "The schedule (recurrenceid), job or dead letter id.",
+				"schema": {
+					"type": "string"
+				}
+			},
+			"group": {
+				"name": "group",
+				"in": "path",
+				"required": true,
+				"description": "The group: a literal NATS subject token sequence.",
+				"schema": {
+					"type": "string"
+				}
+			},
+			"status": {
+				"name": "status",
+				"in": "query",
+				"description": "Only these statuses; repeat for several.",
+				"schema": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"style": "form",
+				"explode": true
+			},
+			"listGroup": {
+				"name": "group",
+				"in": "query",
+				"description": "Only this group's.",
+				"schema": {
+					"type": "string"
+				}
+			},
+			"after": {
+				"name": "after",
+				"in": "query",
+				"description": "The `next` of the previous page.",
+				"schema": {
+					"type": "string"
+				}
+			},
+			"limit": {
+				"name": "limit",
+				"in": "query",
+				"schema": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 1000,
+					"default": 100
+				}
+			},
+			"apply": {
+				"name": "apply",
+				"in": "query",
+				"description": "An embedded queue: `instant` rewrites pending jobs too.",
+				"schema": {
+					"type": "string",
+					"enum": ["instant"]
+				}
+			}
+		},
+		"securitySchemes": {
+			"basic": {
+				"type": "http",
+				"scheme": "basic",
+				"description": "NATS user and password."
+			},
+			"token": {
+				"type": "http",
+				"scheme": "bearer",
+				"description": "NATS token."
+			},
+			"signed": {
+				"type": "apiKey",
+				"in": "header",
+				"name": "Hydra-Signature",
+				"description": "NKey or JWT (.creds) users sign each request: `Hydra-Nkey: U...` or `Hydra-JWT: <user JWT>`, `Hydra-Date` (RFC 3339, within max_skew of the gateway's clock) and `Hydra-Signature`, the ed25519 signature (raw URL base64) of `METHOD\\nHOST\\nREQUEST-URI\\nHydra-Date\\nhex(sha256(body))`. See docs/GATEWAY.md."
+			},
+			"mtls": {
+				"type": "mutualTLS",
+				"description": "A client certificate mapped to a user (verify_and_map)."
+			}
+		}
+	}
+}

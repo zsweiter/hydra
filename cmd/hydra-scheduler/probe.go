@@ -14,7 +14,8 @@ import (
 // port (ADMIN_ADDR), from least to most demanding:
 //
 //	probe -live     the process answers                        /livez
-//	probe -ready    NATS connected, streams consumed, store up /readyz
+//	probe -ready    NATS connected, streams consumed (unless   /readyz
+//	                definitions come over HTTP), store up
 //	probe -healthy  ready, and no schedule's delivery stalled  /healthz
 var probes = map[string]string{
 	"-live":    "/livez",
@@ -71,7 +72,7 @@ func probe(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		var why [256]byte
 		n, _ := resp.Body.Read(why[:])

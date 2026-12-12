@@ -31,7 +31,6 @@ type Pool struct {
 	activeWorkers    atomic.Int32
 	minWorkers       int
 	maxWorkers       int
-	batchSize        int
 	leaseTTL         time.Duration
 	scaleDownIdle    time.Duration
 	scaleUpThreshold float64
@@ -43,8 +42,9 @@ type Pool struct {
 
 	// acks feeds the acker, which acknowledges completed jobs
 	// in batches.
-	acks      chan string
-	ackerDone chan struct{}
+	acks       chan string
+	ackerDone  chan struct{}
+	acksFailed atomic.Int64
 
 	// interrupter releases jobs whose data changed while they
 	// ran (nil when the store cannot). running holds how to stop
@@ -64,7 +64,6 @@ const ackBatch = 256
 type Config struct {
 	MinWorkers    int
 	MaxWorkers    int
-	BatchSize     int
 	LeaseTTL      time.Duration
 	ScaleDownIdle time.Duration
 
@@ -171,7 +170,12 @@ func (p *Pool) runAcker() {
 				break drain
 			}
 		}
-		p.storage.AckJobs(context.Background(), batch)
+		if err := p.storage.AckJobs(context.Background(), batch); err != nil {
+			p.acksFailed.Add(int64(len(batch)))
+			p.log.Error(fmt.Errorf("ack jobs: %w", err), logger.Fields{
+				"jobs": len(batch), "retry": "when their leases expire",
+			})
+		}
 	}
 }
 
@@ -183,6 +187,12 @@ func (p *Pool) JobChan() chan<- *domain.Job {
 // ActiveWorkers returns the current number of active workers.
 func (p *Pool) ActiveWorkers() uint64 {
 	return uint64(p.activeWorkers.Load())
+}
+
+// AcksFailed returns how many completed jobs could not be
+// acknowledged: they run again once their leases expire.
+func (p *Pool) AcksFailed() int64 {
+	return p.acksFailed.Load()
 }
 
 func (p *Pool) spawnWorker(permanent bool) {

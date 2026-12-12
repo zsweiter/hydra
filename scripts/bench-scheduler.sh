@@ -4,11 +4,11 @@
 # whose data lives under the work directory. Two loads, each on
 # a fresh environment:
 #
-#   peak     examples/e2e: PEAK "once" definitions due at the
+#   peak     tests/e2e/scheduler: PEAK "once" definitions due at the
 #            same second, LOOP intervals, CANCEL cancels
-#   sustain  examples/sustain: N interval schedules every
+#   sustain  tests/e2e/sustain: N interval schedules every
 #            PERIOD_S, spread evenly (N/PERIOD_S occurrences/s)
-#   rules    examples/rules: RULES_N cron and RRULE schedules
+#   rules    tests/e2e/rules: RULES_N cron and RRULE schedules
 #            every minute in 8 zones, spread over the minute
 #            (RULES_N/60 occurrences/s), each occurrence checked
 #            against its expected instant
@@ -20,9 +20,9 @@
 #   BENCH_STORES   default "sqlite redis postgres"
 #   BENCH_MODES    default "peak sustain rules"
 #   BENCH_DIR      where to keep results (default a new temp dir)
-#   PEAK LOOP CANCEL LEAD_S MAX_WAIT_S     see examples/e2e
-#   N PERIOD_S SUSTAIN_LEAD_S MEASURE_S    see examples/sustain
-#   RULES_N RULES_LEAD_S                   see examples/rules
+#   PEAK LOOP CANCEL LEAD_S MAX_WAIT_S     see tests/e2e/scheduler
+#   N PERIOD_S SUSTAIN_LEAD_S MEASURE_S    see tests/e2e/sustain
+#   RULES_N RULES_LEAD_S                   see tests/e2e/rules
 #
 # Run with make bench-scheduler.
 set -euo pipefail
@@ -90,17 +90,17 @@ for store in $stores; do
 		status=0
 		case $mode in
 		peak)
-			(cd examples && NATS_URL="nats://127.0.0.1:$nats_port" PEAK=${PEAK:-100000} LOOP=${LOOP:-2000} \
+			(cd tests/e2e && NATS_URL="nats://127.0.0.1:$nats_port" PEAK=${PEAK:-100000} LOOP=${LOOP:-2000} \
 				CANCEL=${CANCEL:-500} LEAD_S=${LEAD_S:-60} MAX_WAIT_S=${MAX_WAIT_S:-180} \
-				go run ./e2e) >"$work/report.json" 2>"$work/driver.log" || status=$?
+				go run ./scheduler) >"$work/report.json" 2>"$work/driver.log" || status=$?
 			;;
 		sustain)
-			(cd examples && NATS_URL="nats://127.0.0.1:$nats_port" N=${N:-1000000} PERIOD_S=${PERIOD_S:-300} \
+			(cd tests/e2e && NATS_URL="nats://127.0.0.1:$nats_port" N=${N:-1000000} PERIOD_S=${PERIOD_S:-300} \
 				LEAD_S=${SUSTAIN_LEAD_S:-300} MEASURE_S=${MEASURE_S:-300} \
 				go run ./sustain) >"$work/report.json" 2>"$work/driver.log" || status=$?
 			;;
 		rules)
-			(cd examples && NATS_URL="nats://127.0.0.1:$nats_port" N=${RULES_N:-200000} \
+			(cd tests/e2e && NATS_URL="nats://127.0.0.1:$nats_port" N=${RULES_N:-200000} \
 				LEAD_S=${RULES_LEAD_S:-120} MEASURE_S=${MEASURE_S:-300} \
 				go run ./rules) >"$work/report.json" 2>"$work/driver.log" || status=$?
 			;;

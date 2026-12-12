@@ -6,7 +6,7 @@
 #   E2E_STORE=sqlite|redis   store of the scheduler (default sqlite)
 #   E2E_INSTANCES=n          schedulers sharing the store (redis only)
 #   E2E_KILL=1               SIGKILL one instance when the peak is due
-#   PEAK, LOOP, CANCEL, LEAD_S, MAX_WAIT_S   see examples/e2e
+#   PEAK, LOOP, CANCEL, LEAD_S, MAX_WAIT_S   see tests/e2e/scheduler
 #   E2E_PPROF=1              save a CPU profile of instance 1 (E2E_PPROF_SECONDS, default 30)
 #
 # Exits non-zero when an occurrence is lost, duplicated or wrong.
@@ -69,7 +69,7 @@ if [ "${E2E_PPROF:-}" = 1 ]; then
 fi
 
 status=0
-(cd examples && NATS_URL="nats://localhost:$nats_port" KILL_PID=$kill_pid go run ./e2e) || status=$?
+(cd tests/e2e && NATS_URL="nats://localhost:$nats_port" KILL_PID=$kill_pid go run ./scheduler) || status=$?
 if [ -n "${profiler:-}" ]; then
 	wait "$profiler" || true
 	echo "CPU profile: go tool pprof $work/cpu.pprof"

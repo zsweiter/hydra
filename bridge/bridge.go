@@ -28,6 +28,7 @@ import (
 	"github.com/zsweiter/hydra/contract"
 	"github.com/zsweiter/hydra/domain"
 	"github.com/zsweiter/hydra/pkg/logger"
+	"github.com/zsweiter/hydra/storage"
 )
 
 // Header is a broker-neutral multi-valued header map.
@@ -110,7 +111,10 @@ type BatchPublisher interface {
 type Registry interface {
 	Load(ctx context.Context, ids []string) ([]*domain.JobSchedule, error)
 	Save(ctx context.Context, schedules []*domain.JobSchedule) ([]error, error)
-	Delete(ctx context.Context, ids []string) error
+	Remove(ctx context.Context, ids []string) error
+
+	// Members pages through the IDs of a group's schedules.
+	Members(ctx context.Context, q storage.MemberQuery) ([]string, error)
 }
 
 // Option configures a Bridge.
@@ -192,6 +196,18 @@ func (b *Bridge) Metrics() *Metrics {
 	return &b.metrics
 }
 
+// Prefix returns the subject prefix definitions are published
+// under (see WithPrefix).
+func (b *Bridge) Prefix() string {
+	return b.prefix
+}
+
+// Binding returns how the broker carries CloudEvents headers
+// (see WithBinding).
+func (b *Bridge) Binding() contract.Binding {
+	return b.binding
+}
+
 // Attributes returns the CloudEvents attributes of h, by name.
 func (b *Bridge) Attributes(h Header) map[string]string {
 	attrs := make(map[string]string, len(h))
@@ -208,13 +224,31 @@ func (b *Bridge) Attributes(h Header) map[string]string {
 // Adapters that process messages concurrently send messages
 // with the same key to the same worker, so changes to one
 // schedule apply in order.
+//
+// The changes of a whole group go through their own key, so
+// they apply in order among themselves; against the changes of
+// its members, the stored versions keep the order.
 func (b *Bridge) Key(msg Message) string {
-	id := msg.Header.Get(b.binding.Header(contract.AttrRecID))
-	if id == "" {
-		return ""
-	}
 	subject, _ := b.Subject(msg.Subject)
-	return ScheduleKey(subject, id)
+	if id := msg.Header.Get(b.binding.Header(contract.AttrRecID)); id != "" {
+		return ScheduleKey(subject, id)
+	}
+
+	if group := msg.Header.Get(b.binding.Header(contract.AttrGroup)); group != "" {
+		return "group:" + GroupKey(subject, group)
+	}
+
+	return ""
+}
+
+// Barrier reports whether msg changes a whole group: it applies
+// to the members stored when it is processed, so a member
+// published before it must be processed first. Over a broker
+// processing keys in parallel, the consumer holds such a
+// message until what was published before it is processed.
+func (b *Bridge) Barrier(msg Message) bool {
+	return msg.Header.Get(b.binding.Header(contract.AttrRecID)) == "" &&
+		msg.Header.Get(b.binding.Header(contract.AttrGroup)) != ""
 }
 
 // Subject returns the subject occurrences of a definition
@@ -231,6 +265,20 @@ func (b *Bridge) Subject(subject string) (string, bool) {
 // subjects.
 func ScheduleKey(subject, id string) string {
 	return subject + "|" + strings.TrimSpace(id)
+}
+
+// GroupKey returns the group a recurrencegroup is stored as,
+// given the subject of its definitions (see Bridge.Subject):
+// like a recurrenceid, the same group name can be reused on
+// different subjects.
+func GroupKey(subject, group string) string {
+	return subject + "|" + group
+}
+
+// GroupName returns the recurrencegroup of a schedule stored by
+// the bridge, or "".
+func GroupName(sch *domain.JobSchedule) string {
+	return sch.Metadata[metaGroup]
 }
 
 // revisionID is the ID an archived revision is kept under.

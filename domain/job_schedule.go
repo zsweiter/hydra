@@ -62,11 +62,18 @@ const (
 // Instead, it generates Job instances according
 // to its recurrence rule.
 type JobSchedule struct {
-	ID            string
-	Name          string
-	Queue         QueueName
-	Data          []byte
-	Metadata      map[string]string
+	ID       string
+	Name     string
+	Queue    QueueName
+	Data     []byte
+	Metadata map[string]string
+
+	// Group, when set, puts the schedule in a group: listed,
+	// counted and paused, resumed, cancelled or deleted
+	// together (see ValidateGroup). The jobs it generates
+	// belong to the same group.
+	Group string
+
 	Rule          ScheduleRule
 	Status        ScheduleStatus
 	MisfirePolicy MisfirePolicy
@@ -115,6 +122,12 @@ func (s *JobSchedule) SetStartTime(t time.Time) *JobSchedule {
 
 func (s *JobSchedule) SetEndTime(t time.Time) *JobSchedule {
 	s.Rule.EndAt = &t
+	return s
+}
+
+// SetGroup sets the schedule's group, returning the schedule for chaining.
+func (s *JobSchedule) SetGroup(group string) *JobSchedule {
+	s.Group = group
 	return s
 }
 

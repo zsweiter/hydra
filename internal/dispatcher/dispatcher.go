@@ -154,8 +154,7 @@ func (d *Dispatcher) claimFromQueues(ctx context.Context) ([]storage.LeasedJob, 
 		return nil, err
 	}
 
-	var cap int
-	cap = min(len(queues), d.batchSize)
+	var cap = min(len(queues), d.batchSize)
 	all := make([]storage.LeasedJob, 0, cap)
 
 	for _, q := range queues {

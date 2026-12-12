@@ -33,6 +33,7 @@ func (s *Storage) migrate() error {
 			backoff_max_ms INTEGER DEFAULT 10000,
 			schedule_id TEXT,
 			idempotency_key TEXT DEFAULT '',
+			group_name TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		);
@@ -66,6 +67,7 @@ func (s *Storage) migrate() error {
 			generated_jobs INTEGER DEFAULT 0,
 			version INTEGER NOT NULL DEFAULT 0,
 			shard INTEGER NOT NULL DEFAULT 0,
+			group_name TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		);
@@ -123,6 +125,14 @@ func (s *Storage) migrate() error {
 		}
 	}
 
+	// Rows stored before groups existed belong to none.
+	if _, err := s.addColumnIfMissing("ha_schedules", "group_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.addColumnIfMissing("ha_jobs", "group_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+
 	// Finished and cancelled schedules and completed jobs stay
 	// as history; these indexes keep the hot paths (active
 	// schedules, a schedule's jobs, expired leases) from
@@ -131,6 +141,13 @@ func (s *Storage) migrate() error {
 	// idx_jobs_claim matches ClaimJobs' ORDER BY run_at,
 	// priority, so claiming never sorts jobs due at the same
 	// time; it replaces idx_jobs_queue_status.
+	//
+	// The group indexes are partial: most rows have no group,
+	// so writing them costs nothing there and the hot paths
+	// never touch them. Queries by group repeat
+	// "group_name <> ''" so the planner can use them. Status
+	// trails id in idx_schedules_group so member pages and
+	// counts by status read the index alone.
 	_, err = s.db.ExecContext(context.Background(), `
 		DROP INDEX IF EXISTS idx_jobs_queue_status;
 		CREATE INDEX IF NOT EXISTS idx_jobs_claim ON ha_jobs(queue, status, run_at, priority);
@@ -139,6 +156,9 @@ func (s *Storage) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_schedules_due ON ha_schedules(status, next_run_at, shard);
 		CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON ha_jobs(schedule_id, updated_at);
 		CREATE INDEX IF NOT EXISTS idx_leases_expires ON ha_leases(expires_at);
+		CREATE INDEX IF NOT EXISTS idx_schedules_group ON ha_schedules(group_name, id, status) WHERE group_name <> '';
+		CREATE INDEX IF NOT EXISTS idx_jobs_group_status ON ha_jobs(group_name, status) WHERE group_name <> '';
+		CREATE INDEX IF NOT EXISTS idx_jobs_group_updated ON ha_jobs(group_name, updated_at) WHERE group_name <> '';
 	`)
 	return err
 }
@@ -172,13 +192,13 @@ func (s *Storage) backfillShards() error {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		ids = append(ids, id)
 	}
 
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
@@ -188,7 +208,7 @@ func (s *Storage) backfillShards() error {
 		return err
 	}
 
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, id := range ids {
 		if _, err := tx.ExecContext(ctx, `UPDATE ha_schedules SET shard = ? WHERE id = ?`, domain.ScheduleShard(id), id); err != nil {
 			return err

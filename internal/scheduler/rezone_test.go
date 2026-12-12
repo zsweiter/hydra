@@ -37,7 +37,7 @@ func TestStaleZoneOccurrenceFiresCorrected(t *testing.T) {
 	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	go s.Run(runCtx)
+	go func() { _ = s.Run(runCtx) }() // only returns ctx.Err(); not awaited
 	deadline := time.Now().Add(3 * time.Second)
 	for s.Stats().Claimed == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)

@@ -76,7 +76,7 @@ await hydra.updateScheduleState("payments.charges", `renewal-${sub.id}`, State.A
 
 // The customer cancels: the schedule and its history are gone.
 // (Use State.CANCELLED instead to keep it as history.)
-await hydra.updateScheduleState("payments.charges", `renewal-${sub.id}`, State.DELETED);
+await hydra.updateScheduleState("payments.charges", `renewal-${sub.id}`, State.REMOVED);
 console.log(`cancelled ${sub.id}`);
 
 await hydra.close();

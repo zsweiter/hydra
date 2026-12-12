@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of an application on hydra-scheduler: a
 # producer of definitions and a consumer that acks, naks, leaves
-# unanswered and terminates occurrences (examples/ackflow),
+# unanswered and terminates occurrences (tests/e2e/ackflow),
 # against a real NATS JetStream in a throwaway container, with
 # the SQLite store. Both run with go run. Run with
 # make e2e-ackflow.
@@ -33,7 +33,7 @@ BROKER_URL="nats://127.0.0.1:$nats_port" SCHEDULE_SOURCES=SCHEDULES STORE="sqlit
 pid=$!
 
 status=0
-(cd examples && NATS_URL="nats://127.0.0.1:$nats_port" SCHEDULER_LOG="$work/scheduler.log" go run ./ackflow) || status=$?
+(cd tests/e2e && NATS_URL="nats://127.0.0.1:$nats_port" SCHEDULER_LOG="$work/scheduler.log" go run ./ackflow) || status=$?
 
 echo "--- scheduler metrics"
 curl -s http://127.0.0.1:18190/metrics | grep -E '^hydra_(definitions_total|occurrences_published_total|schedules_rezoned_total)' || true

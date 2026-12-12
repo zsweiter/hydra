@@ -7,6 +7,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -34,7 +35,7 @@ type Storage struct {
 var (
 	_ storage.Storage               = (*Storage)(nil)
 	_ storage.LightScheduleLoader   = (*Storage)(nil)
-	_ storage.ScheduleBatchDeleter  = (*Storage)(nil)
+	_ storage.ScheduleBatchRemover  = (*Storage)(nil)
 	_ storage.PendingJobDataUpdater = (*Storage)(nil)
 	_ storage.RunningJobInterrupter = (*Storage)(nil)
 )
@@ -56,7 +57,7 @@ func Use(db *sql.DB) (*Storage, error) {
 
 	// run migration on startup
 	if err := s.migrate(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
 	}
 
@@ -101,7 +102,7 @@ func New(path string) (*Storage, error) {
 
 	reads, err := sql.Open("sqlite3", connStr+sep+params+"&mode=ro")
 	if err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("sqlite open: %w", err)
 	}
 
@@ -119,7 +120,7 @@ func (s *Storage) Stats(ctx context.Context) (storage.Stats, error) {
 		return st, err
 	}
 
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
 		var q domain.QueueName
@@ -142,10 +143,12 @@ func (s *Storage) Stats(ctx context.Context) (storage.Stats, error) {
 }
 
 func (s *Storage) Close() error {
+	var err error
 	if s.reads != s.db {
-		s.reads.Close()
+		err = s.reads.Close()
 	}
-	return s.db.Close()
+
+	return errors.Join(err, s.db.Close())
 }
 
 var _ storage.ClaimConcurrencyLimiter = (*Storage)(nil)

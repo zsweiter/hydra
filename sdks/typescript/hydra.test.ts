@@ -173,7 +173,7 @@ test("updateScheduleState maps the state enum to the state actions", async () =>
 		[State.ACTIVE, "resume"],
 		[State.PAUSED, "pause"],
 		[State.CANCELLED, "cancel"],
-		[State.DELETED, "delete"],
+		[State.REMOVED, "delete"],
 	];
 	for (const [state, action] of want) {
 		await hydra.updateScheduleState("payments.charges", "renewal-sub-9", state);
@@ -234,4 +234,41 @@ test("every event has a fresh id", async () => {
 	assert.notEqual(published[0].id, published[1].id);
 	assert.equal(DEFINITION_PREFIX, "schedule.");
 	assert.equal(ScheduleType.CRON, "cron");
+});
+
+test("groups: a schedule carries its group, updateGroupState changes the whole group", async () => {
+	const published: Wire[] = [];
+	const hydra = testClient(published);
+
+	await hydra.upsertSchedule("reminders", { id: "r1", rule: intervalRule(3_600_000), group: "tenant-7" });
+	assert.equal(attrs(last(published)).recurrencegroup, "tenant-7");
+	await hydra.upsertSchedule("reminders", { id: "r2", rule: intervalRule(3_600_000) });
+	assert.equal(attrs(last(published)).recurrencegroup, undefined);
+
+	const want: [State, string][] = [
+		[State.ACTIVE, "resume"],
+		[State.PAUSED, "pause"],
+		[State.CANCELLED, "cancel"],
+		[State.REMOVED, "delete"],
+	];
+	for (const [state, action] of want) {
+		await hydra.updateGroupState("reminders", "tenant-7", state);
+		const w = last(published);
+		assert.equal(w.subject, "schedule.reminders");
+		const got = attrs(w);
+		assert.equal(got.recurrenceaction, action);
+		assert.equal(got.recurrencegroup, "tenant-7");
+		assert.equal(got.recurrenceid, undefined);
+	}
+
+	for (const bad of ["", "a b", "a|b", "a\u0001", "g".repeat(256)]) {
+		await assert.rejects(() => hydra.updateGroupState("reminders", bad, State.PAUSED), `group ${JSON.stringify(bad)}`);
+		if (bad) await assert.rejects(() => hydra.upsertSchedule("reminders", { id: "r", rule: intervalRule(1000), group: bad }));
+	}
+	// An empty group is no group, as in Go.
+	await hydra.upsertSchedule("reminders", { id: "r3", rule: intervalRule(1000), group: "" });
+	assert.equal(attrs(last(published)).recurrencegroup, undefined);
+
+	const occ = parseOccurrence({ hydraschedule: "r1", hydraoccurrence: "2026-12-11T09:00:00Z", hydragroup: "tenant-7" });
+	assert.equal(occ?.group, "tenant-7");
 });

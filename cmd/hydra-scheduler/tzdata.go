@@ -44,7 +44,7 @@ func tzdataVersion(dir string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	line, _ := bufio.NewReader(f).ReadString('\n')
 	v, ok := strings.CutPrefix(strings.TrimSpace(line), "# version ")
 	if !ok {

@@ -53,7 +53,9 @@ func TestAckJob(t *testing.T) {
 	ctx := context.Background()
 
 	job := &domain.Job{ID: "job-1", Queue: "emails"}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 	if err := s.AckJobs(ctx, []string{leased[0].Job.ID}); err != nil {
@@ -71,7 +73,9 @@ func TestFailJobRetry(t *testing.T) {
 		MaxAttempts: 3,
 		Backoff:     domain.DefaultBackoff(),
 	}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 
 	result, err := s.FailJob(ctx, leased[0].Job, assertErr{})
@@ -94,7 +98,9 @@ func TestFailJobDeadLetter(t *testing.T) {
 		Attempts:    1,
 		Backoff:     domain.DefaultBackoff(),
 	}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	leased, _ := s.ClaimJobs(ctx, "emails", "w1", 10, time.Minute)
 
 	result, err := s.FailJob(ctx, leased[0].Job, assertErr{})
@@ -119,7 +125,9 @@ func TestPromoteScheduled(t *testing.T) {
 
 	// Create a job with RunAt in the future so it goes to scheduled
 	job := &domain.Job{ID: "due-soon", Queue: "emails", RunAt: time.Now().Add(time.Hour)}
-	s.SaveJob(ctx, job)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 
 	stats, _ := s.Stats(ctx)
 	if stats.ScheduledCount != 1 {
@@ -152,8 +160,12 @@ func TestRecoverOrphaned(t *testing.T) {
 	ctx := context.Background()
 
 	job := &domain.Job{ID: "orphan", Queue: "emails"}
-	s.SaveJob(ctx, job)
-	s.ClaimJobs(ctx, "emails", "w1", 10, time.Millisecond)
+	if err := s.SaveJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimJobs(ctx, "emails", "w1", 10, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Millisecond)
 
 	recovered, err := s.RecoverOrphaned(ctx, time.Now())
@@ -189,13 +201,17 @@ func TestSaveAndLoadSchedule(t *testing.T) {
 	}
 }
 
-func TestDeleteSchedule(t *testing.T) {
+func TestRemoveSchedule(t *testing.T) {
 	s := New()
 	ctx := context.Background()
 
 	sch := &domain.JobSchedule{ID: "sched-1", Status: domain.ScheduleActive}
-	s.SaveSchedule(ctx, sch)
-	s.DeleteSchedule(ctx, "sched-1")
+	if err := s.SaveSchedule(ctx, sch); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveSchedule(ctx, "sched-1"); err != nil {
+		t.Fatal(err)
+	}
 
 	schedules, _ := s.LoadSchedules(ctx, []string{"sched-1"})
 	if len(schedules) != 0 {
@@ -207,8 +223,12 @@ func TestStats(t *testing.T) {
 	s := New()
 	ctx := context.Background()
 
-	s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "emails"})
-	s.SaveJob(ctx, &domain.Job{ID: "j2", Queue: "emails", RunAt: time.Now().Add(time.Hour)})
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j1", Queue: "emails"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveJob(ctx, &domain.Job{ID: "j2", Queue: "emails", RunAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 
 	stats, err := s.Stats(ctx)
 	if err != nil {

@@ -1,4 +1,4 @@
-# Release workflow triggered by version tags (e.g., git tag v0.2.7 && git push --tags).
+# Release workflow triggered by version tags (e.g., git tag v0.3.0 && git push --tags).
 # Runs CI first, then publishes:
 # - Multi-arch Docker images to ghcr.io/<owner>/hydra-scheduler (sqlite, redis, postgres)
 # - Static Linux binaries (.tar.gz) + SHA256SUMS to GitHub Releases
@@ -34,6 +34,8 @@ jobs:
             fail-fast: true
             matrix:
                 store: [sqlite, redis, postgres]
+                # -http: with the HTTP gateway (build tag http).
+                variant: ["", "-http"]
         steps:
             - uses: actions/checkout@v7
 
@@ -56,12 +58,12 @@ jobs:
                   images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/hydra-scheduler
                   flavor: latest=false
                   tags: |
-                      type=semver,pattern={{version}},suffix=-${{ matrix.store }}
-                      type=semver,pattern={{major}}.{{minor}},suffix=-${{ matrix.store }}
-                      type=raw,value=${{ matrix.store }}
+                      type=semver,pattern={{version}},suffix=-${{ matrix.store }}${{ matrix.variant }}
+                      type=semver,pattern={{major}}.{{minor}},suffix=-${{ matrix.store }}${{ matrix.variant }}
+                      type=raw,value=${{ matrix.store }}${{ matrix.variant }}
                   labels: |
-                      org.opencontainers.image.title=hydra-scheduler (${{ matrix.store }})
-                      org.opencontainers.image.description=Recurring event scheduler for NATS JetStream, ${{ matrix.store }} store
+                      org.opencontainers.image.title=hydra-scheduler (${{ matrix.store }}${{ matrix.variant }})
+                      org.opencontainers.image.description=Recurring event scheduler for NATS JetStream, ${{ matrix.store }} store${{ matrix.variant && '; definitions over HTTP with GATEWAY_ADDR' || '' }}
 
             - name: Build and push
               uses: docker/build-push-action@v7
@@ -71,12 +73,13 @@ jobs:
                   platforms: ${{ env.PLATFORMS }}
                   build-args: |
                       STORE=${{ matrix.store }}
+                      HTTP=${{ matrix.variant && '1' || '0' }}
                       VERSION=${{ steps.version.outputs.version }}
                   push: true
                   tags: ${{ steps.meta.outputs.tags }}
                   labels: ${{ steps.meta.outputs.labels }}
-                  cache-from: type=gha,scope=${{ matrix.store }}
-                  cache-to: type=gha,scope=${{ matrix.store }},mode=max
+                  cache-from: type=gha,scope=${{ matrix.store }}${{ matrix.variant }}
+                  cache-to: type=gha,scope=${{ matrix.store }}${{ matrix.variant }},mode=max
 
     binaries:
         needs: image
@@ -84,6 +87,8 @@ jobs:
         strategy:
             matrix:
                 store: [sqlite, redis, postgres]
+                # -http: with the HTTP gateway (build tag http).
+                variant: ["", "-http"]
         steps:
             - uses: actions/checkout@v7
 
@@ -104,9 +109,10 @@ jobs:
                   platforms: ${{ env.PLATFORMS }}
                   build-args: |
                       STORE=${{ matrix.store }}
+                      HTTP=${{ matrix.variant && '1' || '0' }}
                       VERSION=${{ steps.version.outputs.version }}
                   outputs: type=local,dest=out
-                  cache-from: type=gha,scope=${{ matrix.store }}
+                  cache-from: type=gha,scope=${{ matrix.store }}${{ matrix.variant }}
 
             - name: Package
               run: |
@@ -114,9 +120,9 @@ jobs:
                   mkdir dist
                   for dir in out/linux_*; do
                     arch="${dir#out/linux_}"
-                    name="hydra-scheduler-${{ matrix.store }}-${version}-linux-${arch}"
+                    name="hydra-scheduler-${{ matrix.store }}${{ matrix.variant }}-${version}-linux-${arch}"
                     mkdir "$name"
-                    cp "$dir/hydra-scheduler-${{ matrix.store }}" "$name/hydra-scheduler"
+                    cp "$dir/hydra-scheduler-${{ matrix.store }}${{ matrix.variant }}" "$name/hydra-scheduler"
                     cp LICENSE README.md "$name/"
                     tar -czf "dist/$name.tar.gz" "$name"
                   done
@@ -124,7 +130,7 @@ jobs:
 
             - uses: actions/upload-artifact@v7
               with:
-                  name: binaries-${{ matrix.store }}
+                  name: binaries-${{ matrix.store }}${{ matrix.variant }}
                   path: dist/*.tar.gz
                   if-no-files-found: error
 

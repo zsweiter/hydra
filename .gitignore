@@ -67,3 +67,4 @@ bench/current.txt
 bridge.test
 
 cmd/hydra-scheduler/hydra-scheduler
+examples/producer

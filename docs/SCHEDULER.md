@@ -36,6 +36,27 @@ The only convention is the **prefix**: a definition is published on
 definition on `schedule.payments.charge` produces messages on
 `payments.charge`.
 
+### Or over HTTP
+
+The `-http` images take definitions over HTTP instead, with `GATEWAY_ADDR`
+set: your app calls the scheduler's gateway, gets an answer once the
+schedule is stored (or why it was refused), and occurrences still go to the
+broker. The Go client (`gateway/client`, imported as `hydra_client`) picks
+the way by itself: it pings the gateway at `Connect`, and uses HTTP if it
+answers `pong`, NATS otherwise. Your code is the same either way.
+
+```mermaid
+flowchart LR
+    App["Your app<br/>(hydra_client)"] -- "PUT …/schedules/charge-9<br/>charge + rule" --> GW["hydra-scheduler -http<br/>gateway"]
+    GW -- "201 registered" --> App
+    GW --> Hydra(("hydra<br/>agenda"))
+    Hydra -- "on the 5th, a copy" --> Out[["payments.charge<br/>occurrences"]]
+    Out --> Worker["Your consumers"]
+```
+
+One way or the other, never both: see
+[GATEWAY.md](GATEWAY.md#hydra-scheduler-from-the-broker-or-over-http).
+
 ## The life of a schedule
 
 A subscription billed on the 5th of every month at 9:00, Santiago time, for a

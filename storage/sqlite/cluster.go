@@ -34,7 +34,7 @@ func (s *Storage) Heartbeat(ctx context.Context, instanceID string, ttl time.Dur
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now()
 	if ttl > 0 {
@@ -58,13 +58,13 @@ func (s *Storage) Heartbeat(ctx context.Context, instanceID string, ttl time.Dur
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		live = append(live, id)
 	}
 
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}

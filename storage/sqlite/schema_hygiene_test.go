@@ -14,7 +14,11 @@ func TestSchemaHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	tables := map[string]bool{}
 	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -22,7 +26,11 @@ func TestSchemaHygiene(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer rows.Close()
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
@@ -39,7 +47,11 @@ func TestSchemaHygiene(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer rows.Close()
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {

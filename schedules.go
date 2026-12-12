@@ -20,6 +20,10 @@ func (q *queue) UpsertSchedule(ctx context.Context, queueName QueueName, schedul
 		return fmt.Errorf("queue is not running")
 	}
 
+	if err := ValidateGroup(schedule.Group); err != nil {
+		return err
+	}
+
 	schedule.Queue = queueName
 	if schedule.ID == "" {
 		id, err := domain.New()
@@ -67,10 +71,10 @@ func (q *queue) prepareSchedule(ctx context.Context, schedule *JobSchedule) erro
 	return rule.Prepare(schedule, prev, time.Now())
 }
 
-// RemoveSchedule cancels a schedule. The record is kept with
+// CancelSchedule cancels a schedule. The record is kept with
 // status ScheduleCancelled as history; jobs already generated
 // are unaffected.
-func (q *queue) RemoveSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
+func (q *queue) CancelSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
 	if !q.isRunning.Load() {
 		return fmt.Errorf("queue is not running")
 	}
@@ -87,9 +91,9 @@ func (q *queue) RemoveSchedule(ctx context.Context, queueName QueueName, schedul
 	return nil
 }
 
-func (q *queue) DeleteSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
-	if err := q.storage.DeleteSchedule(ctx, scheduleID); err != nil {
-		return fmt.Errorf("delete schedule: %w", err)
+func (q *queue) RemoveSchedule(ctx context.Context, queueName QueueName, scheduleID string) error {
+	if err := q.storage.RemoveSchedule(ctx, scheduleID); err != nil {
+		return fmt.Errorf("remove schedule: %w", err)
 	}
 
 	q.scheduler.Notify(scheduler.Event{
@@ -132,6 +136,9 @@ func (q *queue) ResumeSchedule(ctx context.Context, queueName QueueName, schedul
 	if sch.Status != SchedulePaused {
 		return nil
 	}
+
+	// Resumed on its own: no longer waiting for its group.
+	delete(sch.Metadata, MetadataPausedByGroup)
 	if err := ResumeFrom(sch, time.Now()); err != nil {
 		return fmt.Errorf("resume schedule: %w", err)
 	}
@@ -143,6 +150,7 @@ func (q *queue) ResumeSchedule(ctx context.Context, queueName QueueName, schedul
 	if event.Type == scheduler.EventScheduleAdded {
 		event.Type = scheduler.EventScheduleResumed
 	}
+
 	q.scheduler.Notify(event)
 	q.scheduler.Signal()
 

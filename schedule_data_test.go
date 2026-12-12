@@ -16,6 +16,14 @@ func startQueue(t *testing.T) (*queue, context.Context) {
 	return q, ctx
 }
 
+// stopQueue stops q and reports a failure; safe in defer and Cleanup.
+func stopQueue(t testing.TB, ctx context.Context, q *queue) {
+	t.Helper()
+	if err := q.Stop(ctx); err != nil {
+		t.Error(err)
+	}
+}
+
 func upsertHourly(t *testing.T, ctx context.Context, q *queue, id, data string) {
 	t.Helper()
 	sch := NewJobSchedule(id, "charge", []byte(data), IntervalRule(time.Hour))
@@ -29,7 +37,7 @@ func TestChangeScheduleData(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 	upsertHourly(t, ctx, q, "sub-1", `{"amount":100,"phone":"1"}`)
 	before, _ := q.GetSchedule(ctx, "sub-1")
 
@@ -73,10 +81,10 @@ func TestChangeScheduleDataErrors(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 	upsertHourly(t, ctx, q, "bin", "\x08\x96")
 	upsertHourly(t, ctx, q, "gone", `{}`)
-	if err := q.RemoveSchedule(ctx, "billing", "gone"); err != nil {
+	if err := q.CancelSchedule(ctx, "billing", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	versioned := NewJobSchedule("ver", "charge", []byte(`{}`), IntervalRule(time.Hour))
@@ -131,7 +139,7 @@ func TestChangeScheduleDataApply(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 	if err := q.Pause(ctx, "billing"); err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +259,7 @@ func TestChangeScheduleDataStopsRunningJob(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 	defer close(done) // before Stop: a handler still waiting returns
 
 	sch := NewJobSchedule("sub-1", "charge", []byte("v1"), soon())
@@ -292,7 +300,7 @@ func TestChangeScheduleDataRunningJobCompletes(t *testing.T) {
 	if err := q.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Stop(ctx)
+	defer stopQueue(t, ctx, q)
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 

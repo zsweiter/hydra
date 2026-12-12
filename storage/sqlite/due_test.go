@@ -22,7 +22,11 @@ func TestConformanceFile(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		t.Cleanup(func() { s.Close() })
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		return s
 	}, storagetest.SkipDeadLettersIf(schedulerOnly))
 }

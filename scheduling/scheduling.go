@@ -323,7 +323,7 @@ func (s *Service) trimArchives(ctx context.Context, schedules []*domain.JobSched
 		return
 	}
 
-	if err := storage.DeleteSchedules(ctx, s.cfg.Store, stale); err != nil {
+	if err := storage.RemoveSchedules(ctx, s.cfg.Store, stale); err != nil {
 		s.storeErrors.Add(1)
 		s.cfg.Logger.Warn("deleting archived revisions", logger.Fields{"count": len(stale), "error": err.Error()})
 		return
@@ -342,9 +342,15 @@ func (s *Service) Load(ctx context.Context, ids []string) ([]*domain.JobSchedule
 	return s.cfg.Store.LoadSchedules(ctx, ids)
 }
 
+// Members pages through the IDs of a group's schedules (see
+// storage.ScheduleStore.GroupMembers).
+func (s *Service) Members(ctx context.Context, q storage.MemberQuery) ([]string, error) {
+	return s.cfg.Store.GroupMembers(ctx, q)
+}
+
 // Delete removes schedules for good.
-func (s *Service) Delete(ctx context.Context, ids []string) error {
-	if err := storage.DeleteSchedules(ctx, s.cfg.Store, ids); err != nil {
+func (s *Service) Remove(ctx context.Context, ids []string) error {
+	if err := storage.RemoveSchedules(ctx, s.cfg.Store, ids); err != nil {
 		return err
 	}
 

@@ -587,6 +587,7 @@ func (s *Scheduler) buildJob(entry *HeapEntry, sch *domain.JobSchedule, runAt ti
 			RunAt:      runAt,
 			Status:     domain.StatusPending,
 			ScheduleID: &entry.ScheduleID,
+			Group:      sch.Group,
 		})
 	}
 
@@ -606,6 +607,7 @@ func (s *Scheduler) buildJob(entry *HeapEntry, sch *domain.JobSchedule, runAt ti
 		RunAt:      runAt,
 		Status:     domain.StatusPending,
 		ScheduleID: &entry.ScheduleID,
+		Group:      sch.Group,
 
 		MaxAttempts: s.maxAttempts,
 		Backoff:     domain.DefaultBackoff(),
