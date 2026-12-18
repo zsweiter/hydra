@@ -56,7 +56,9 @@ func TestConsumeLeavesNoGoroutines(t *testing.T) {
 	}
 	const consumer = "leak-test"
 	done := make(chan error, 1)
-	go func() { done <- Consume(ctx, js, Config{Streams: defStreams(streams), Consumer: consumer, Workers: 4, IdleTimeout: 200 * time.Millisecond, Health: health}, b) }()
+	go func() {
+		done <- Consume(ctx, js, Config{Streams: defStreams(streams), Consumer: consumer, Workers: 4, IdleTimeout: 200 * time.Millisecond, Health: health}, b)
+	}()
 
 	// Wait for the consumer to exist: a new one delivers from
 	// "new", so a definition published before it attaches is
