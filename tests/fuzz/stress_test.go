@@ -75,12 +75,12 @@ func TestStressAdversarialFlood(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(w)))
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				id := fmt.Sprintf("flood-%d-%d", w, i%50) // 50 schedules, 5 revisions each
 				rec := map[string]string{"id": id}
 				switch rng.Intn(4) {
@@ -181,7 +181,7 @@ func TestStressScheduleExplosion(t *testing.T) {
 	p := newPipeline(t)
 	const n = 2000
 	msgs := make([]bridge.Message, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		rec := map[string]string{
 			"id": fmt.Sprintf("boom-%d", i), "type": "interval", "rule": "PT0.001S",
 		}

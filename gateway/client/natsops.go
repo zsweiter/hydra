@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/textproto"
 	"strings"
 
@@ -142,6 +143,7 @@ func (c *Scheduler) natsUpsert(ctx context.Context, queue QueueName, s JobSchedu
 	case len(s.Metadata) > 0:
 		return Result{}, invalidErr("metadata", errors.New("only an embedded queue takes it"))
 	}
+
 	rule, err := s.Rule.wire()
 	if err != nil {
 		return Result{}, err
@@ -153,12 +155,14 @@ func (c *Scheduler) natsUpsert(ctx context.Context, queue QueueName, s JobSchedu
 		Offset: s.Rule.Offset, Jitter: s.Jitter,
 		Count: s.MaxJobs, Misfire: s.MisfirePolicy.String(), Priority: s.Priority, Target: s.Target,
 	}
+
 	// As the gateway reads the same schedule: JSON data is
 	// application/json unless typed.
 	contentType := s.ContentType
 	if contentType == "" && len(s.Data) > 0 && json.Valid(s.Data) {
 		contentType = "application/json"
 	}
+
 	return c.natsDefine(ctx, queue, d, contract.Event{Source: s.Source, Type: s.Type, ContentType: contentType}, s.Data)
 }
 
@@ -166,6 +170,7 @@ func (c *Scheduler) natsChangeData(ctx context.Context, queue QueueName, id stri
 	if change.ApplyInstant {
 		return Result{}, invalidErr("apply", errors.New("hydra-scheduler applies data to the occurrences not yet published"))
 	}
+
 	ev := contract.Event{}
 	d := contract.Definition{ID: id}
 	switch change.Op {
@@ -182,6 +187,7 @@ func (c *Scheduler) natsChangeData(ctx context.Context, queue QueueName, id stri
 	default:
 		return Result{}, invalidErr("op", fmt.Errorf("data op %d: DataPut, DataPatch or DataRollback", change.Op))
 	}
+
 	return c.natsDefine(ctx, queue, d, ev, change.Data)
 }
 
@@ -206,12 +212,11 @@ func (c *Scheduler) natsSend(ctx context.Context, queue QueueName, d Definition)
 	}
 
 	attrs := map[string]string{"specversion": contract.SpecVersion, "id": d.ID, "source": d.Source, "type": d.Type}
-	for name, v := range d.Extensions {
-		attrs[name] = v
-	}
+	maps.Copy(attrs, d.Extensions)
 	if d.DataContentType != "" {
 		attrs[contract.AttrDataContentType] = d.DataContentType
 	}
+
 	// Refused here as the scheduler would refuse it.
 	if !hasRecurrence(attrs) {
 		return Result{}, invalidErr("recurrence", errors.New("not a definition: no recurrence attributes"))

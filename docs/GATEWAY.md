@@ -178,6 +178,12 @@ store, and only occurrences wait for NATS.
 - **Credentials as NATS:** `WithToken`, `WithBasicAuth`, `WithNKey` (a seed),
   `WithCreds` / `WithCredsFile` (a `.creds` file), `WithKeyPair`; a client
   certificate through `WithHTTPClient`. NKey and JWT users sign each request.
+- **Connections kept open:** without `WithHTTPClient`, up to 64 connections
+  to the gateway stay open between calls, so concurrent producers do not open
+  one per call. Over TLS the client speaks HTTP/2 if the gateway offers it;
+  without TLS, HTTP/1.1. The gateway also serves HTTP/2 without TLS (h2c) to
+  clients that ask for it, through `WithHTTPClient`; measured, it was not
+  faster than HTTP/1.1 with open connections.
 - **Every change answers a `Result`:** its `Effect` (`registered`,
   `unchanged`, `paused`, `data_changed`, `group_changed`...; over NATS
   `accepted`), `Revision`, and for a group how many schedules it `Changed`.
@@ -453,7 +459,7 @@ whitespace or empty tokens.
 | `GATEWAY_ADDR`                        | Take definitions over HTTP on this address, e.g. `:9000`, and not from the broker (off by default; `-http` images only) |
 | `GATEWAY_AUTH_FILE`                   | Users, tokens, nkeys or operator (JSON, above). Required unless `GATEWAY_INSECURE=1`                                    |
 | `GATEWAY_INSECURE`                    | `1`: no authentication, every permission; only behind something that authenticates                                      |
-| `GATEWAY_TLS_CERT`, `GATEWAY_TLS_KEY` | Serve HTTPS                                                                                                             |
+| `GATEWAY_TLS_CERT`, `GATEWAY_TLS_KEY` | Serve HTTPS (HTTP/2 or HTTP/1.1, the client's choice; without TLS, HTTP/1.1 and h2c)                                    |
 | `GATEWAY_TLS_CLIENT_CA`               | Verify client certificates when given, for `verify_and_map`                                                             |
 | `GATEWAY_SUBJECTS`                    | Definition subjects written to, NATS patterns (default `<SCHEDULE_PREFIX>>`)                                            |
 | `GATEWAY_SOURCE`                      | CloudEvents source of definitions made from REST requests (default `/hydra/gateway`)                                    |

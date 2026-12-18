@@ -1,11 +1,19 @@
 # Checks every pull request and every push to main. The release
 # workflow runs it too (workflow_call) before publishing a tag.
 #
-# - go:          gofmt, go vet and unit tests of every module
-# - integration: the Valkey, Dragonfly, PostgreSQL and NATS tests
-#                against throwaway containers
-# - image:       the hydra-scheduler image builds for every store
-#                (linux/amd64 only, nothing is pushed)
+# - lint-and-test: gofmt, vet, golangci-lint and the unit tests
+#                  of every module
+# - vuln:          govulncheck over every module (reachable
+#                  vulnerabilities in the dependencies)
+# - integration:   the Valkey, Dragonfly, PostgreSQL and NATS tests
+#                  against throwaway containers
+# - image:         the hydra-scheduler image builds for every store
+#                  (linux/amd64 only, nothing is pushed)
+#
+# golangci-lint and govulncheck run their official actions; both
+# speak the workspace (go.work), so one run covers the twelve
+# modules. The golangci-lint version matches the one the
+# Makefile's install-tools pins.
 name: ci
 
 on:
@@ -24,7 +32,8 @@ permissions:
     contents: read
 
 jobs:
-    go:
+    lint-and-test:
+        name: Lint and test
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v7
@@ -41,8 +50,34 @@ jobs:
                     echo "gofmt needed on:"; echo "$unformatted"; exit 1
                   fi
 
+            # vet covers what golangci-lint's govet does not see:
+            # cmd/hydra-scheduler's gateway build (-tags http).
+            - name: Vet
+              run: make vet
+
+            - name: Lint
+              uses: golangci/golangci-lint-action@v8
+              with:
+                  version: v2.16.0
+                  cache-dependency-path: "**/go.sum"
+
             - name: Unit tests
               run: make test-all
+
+    vuln:
+        name: Vulnerabilities
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            # govulncheck fetches the vulnerability database: it
+            # fails the build on vulnerabilities reachable from
+            # the code, not on everything a module requires.
+            - name: Vulnerabilities
+              uses: golang/govulncheck-action@v1
+              with:
+                  go-version-file: go.work
+                  cache-dependency-path: "**/go.sum"
 
     integration:
         runs-on: ubuntu-latest

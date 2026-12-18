@@ -8,7 +8,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-func nilStr(s *string) interface{} {
+func nilStr(s *string) any {
 	if s == nil {
 		return nil
 	}
@@ -16,7 +16,7 @@ func nilStr(s *string) interface{} {
 	return *s
 }
 
-func optMillis(t *time.Time) interface{} {
+func optMillis(t *time.Time) any {
 	if t == nil {
 		return nil
 	}

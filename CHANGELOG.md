@@ -7,6 +7,72 @@ broker: `cmd/hydra-scheduler`, `bridge`, `broker/nats`) and the
 **self-hosted queue** (package `hydra`: queues, schedules and
 worker pools).
 
+## 0.3.1
+
+The scheduler's hot paths go lock-free where the access
+pattern allows it, and the memory it keeps after a burst of
+definitions is bounded by what actually fires, not by
+everything that ever fired.
+
+### Added
+
+- **hydra-scheduler:**
+    - `PAYLOAD_CACHE_BYTES`: data budget, in bytes, of the
+      strong part of the payload cache (the payloads of the
+      schedules firing recently, read again without a store
+      round trip). Past it, payloads are kept only weakly and
+      the GC reclaims them when nothing uses them, so idle
+      memory follows the working set: after a burst of 2500
+      definitions of 128 KB, a quiet scheduler holds 17 MB of
+      payloads instead of the 145 MB it kept before, and its
+      RSS comes back to about twice its idle floor.
+    - `MEM_LIMIT_FRACTION`: the fraction of the cgroup memory
+      limit the runtime aims for (default 0.8, was 0.9), so
+      the GC has room to work before the kernel starts
+      reclaiming.
+    - `make install-tools` installs air, golangci-lint and
+      govulncheck; `make vet` and `make vuln` run them over
+      every module, and `make fix` runs `go fix` in each.
+      The Dockerfile builds with `default.pgo` for PGO when
+      one sits at the context root, and its health check runs
+      every 60 s instead of 30 s.
+
+### Changed
+
+- **hydra-scheduler:**
+    - The scheduler's event queue is a lock-free list: `Notify`
+      appends with a single CAS and the run loop takes all
+      queued events with one atomic swap. It no longer takes a
+      mutex on every loop iteration, and a burst of saves no
+      longer contends with the batches being fired.
+    - The shards a member owns are published as an immutable
+      snapshot (copy-on-write): window loads, ownership checks
+      and stats read them without a lock; only a membership
+      change writes.
+    - The compile cache of cron and RRULE rules keeps its two
+      generations in `sync.Map` behind atomic pointers: the
+      get is lock-free (about 4x the mutex map under
+      concurrent compiles, measured) and the rollover is one
+      atomic swap guarded so concurrent puts roll over once,
+      not once each.
+    - The NATS health's set of down streams is copy-on-write:
+      probes read it without a lock.
+    - The memory limit defaults to 80% of the cgroup limit
+      (was 90%), and `go` is 1.27.5 everywhere.
+
+### Fixed
+
+- **hydra-scheduler:**
+    - A window already at its limit no longer grows past it
+      through the events of schedules saved by this instance.
+    - A rule that no longer compiles is remembered for 7 days,
+      not until the log book fills: older revisions are
+      dropped first.
+    - `github.com/redis/go-redis/v9` is 9.7.3, taking in
+      GO-2025-3540 (out of order responses when `CLIENT
+      SETINFO` times out during connection establishment,
+      reachable through the DLQ requeue).
+
 ## 0.3.0
 
 Groups: schedules and jobs can belong to a group, to pause,
@@ -84,7 +150,9 @@ Both targets get both.
       `GATEWAY_SUBJECTS` bounding what it writes to. Metrics
       `hydra_gateway_requests_total{route,code}` and
       `hydra_gateway_request_seconds{route}`. On shutdown it
-      stops taking requests first.
+      stops taking requests first. HTTP/1.1 and HTTP/2 on the
+      same port: over TLS the client picks (ALPN), without TLS
+      HTTP/2 for clients that speak it from the start (h2c).
     - hydra-scheduler takes definitions one way or the other,
       never both. New `-http` images and binaries per store
       (`hydra-scheduler:0.3.0-redis-http`, build tag `http`)
@@ -144,10 +212,20 @@ Both targets get both.
       blanks. Local errors are `*Error` too (`Status` 0).
     - `Retry-After` past what a `time.Duration` holds no longer
       wraps to a negative wait.
+    - Its own HTTP client, not `http.DefaultClient`: up to 64
+      connections to the gateway stay open between calls, where
+      `http.DefaultClient` keeps 2 and so opened a connection per
+      call past two concurrent callers (1,700 for 3,000 calls by
+      64 producers). Upserts by 8 and 64 producers on a Redis
+      store, 12% faster; on SQLite the same, its fsync being the
+      wait. HTTP/2 over TLS when the gateway offers it, HTTP/1.1
+      otherwise; HTTP/2 was not faster (0–20% slower on Redis),
+      so the client does not ask for h2c. `Close` closes its idle
+      connections; `WithHTTPClient` still replaces it.
     - Fuzz targets `FuzzTransportParity` (the same input over
       both, answered and stored alike), `FuzzNATSDefinition`
       and `FuzzGatewayAnswer`, in `make fuzz`.
-    - `make e2e-transport` (`examples/transport`): the same
+    - `make e2e-transport` (`tests/e2e/transport`): the same
       code against the standard and `-http` images on NATS in
       Docker: what fires, the speed of each, and NATS frozen
       while producers write (docs/GATEWAY.md).

@@ -46,6 +46,12 @@
 //	                    0 keeps them (default: P7D)
 //	HISTORY_REVISIONS archived revisions kept per schedule, newest first;
 //	                    0 keeps them all (default: 3)
+//	PAYLOAD_CACHE_BYTES data budget, in bytes, of the strong part of the
+//	                    payload cache (the payloads of schedules firing
+//	                    recently, read again without a store round trip);
+//	                    past it payloads are kept weakly, reclaimed by
+//	                    the GC when unused; 0 takes the default
+//	                    (16777216), 1 keeps only tiny payloads strongly
 //	SHUTDOWN_TIMEOUT how long definitions and the batch under way may still take
 //	                    once a shutdown starts (default: PT5S)
 //	ADMIN_ADDR    internal admin address for /livez, /readyz, /healthz and /metrics (default: off)
@@ -192,18 +198,19 @@ func run(ctx context.Context, log logger.Logger) error {
 
 	b := bridge.New(br.Publisher(), bridge.WithPrefix(cfg.broker.prefix), bridge.WithLogger(log), bridge.WithMaxData(cfg.maxData))
 	svc, err := scheduling.New(scheduling.Config{
-		Store:            store,
-		Deliver:          b.Deliver,
-		Logger:           log,
-		SyncInterval:     cfg.syncInterval,
-		CatchUpBatch:     cfg.catchUpBatch,
-		Window:           cfg.window,
-		WindowLimit:      cfg.windowLimit,
-		FireBatch:        cfg.fireBatch,
-		ClaimConcurrency: cfg.concurrency,
-		HistoryTTL:       cfg.historyTTL,
-		HistoryRevisions: cfg.historyRevisions,
-		DrainTimeout:     cfg.shutdownTimeout,
+		Store:              store,
+		Deliver:            b.Deliver,
+		Logger:             log,
+		SyncInterval:       cfg.syncInterval,
+		CatchUpBatch:       cfg.catchUpBatch,
+		Window:             cfg.window,
+		WindowLimit:        cfg.windowLimit,
+		FireBatch:          cfg.fireBatch,
+		ClaimConcurrency:   cfg.concurrency,
+		HistoryTTL:         cfg.historyTTL,
+		HistoryRevisions:   cfg.historyRevisions,
+		PayloadCacheBudget: cfg.payloadCacheBudget,
+		DrainTimeout:       cfg.shutdownTimeout,
 	})
 	if err != nil {
 		return err
@@ -262,6 +269,7 @@ func run(ctx context.Context, log logger.Logger) error {
 	if err := sdNotify("READY=1"); err != nil {
 		log.Warn("systemd notify failed", logger.Fields{"error": err.Error()})
 	}
+
 	stopping := context.AfterFunc(ctx, func() {
 		if err := sdNotify("STOPPING=1"); err != nil {
 			log.Warn("systemd notify failed", logger.Fields{"error": err.Error()})

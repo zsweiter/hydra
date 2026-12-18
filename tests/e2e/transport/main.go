@@ -121,7 +121,7 @@ func main() {
 	log.Printf("e2e: %s", r.E2E)
 
 	n := envInt("N", 2000)
-	for _, c := range strings.Split(env("CONC", "1,8,64"), ",") {
+	for c := range strings.SplitSeq(env("CONC", "1,8,64"), ",") {
 		conc, _ := strconv.Atoi(c)
 		b, err := runBench(ctx, scheduler, want, n, conc)
 		if err != nil {

@@ -438,7 +438,7 @@ func TestConcurrentScheduleOps(t *testing.T) {
 
 	const n = 50
 	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -514,9 +514,7 @@ func TestClaimOccurrence_Concurrent(t *testing.T) {
 	var mu sync.Mutex
 	won := 0
 	for i := range 10 {
-		wins.Add(1)
-		go func() {
-			defer wins.Done()
+		wins.Go(func() {
 			jobs := []*domain.Job{{ID: fmt.Sprintf("j%d", i), Queue: "q", RunAt: due}}
 			ok, err := storage.ClaimOne(ctx, s, "s1", due, due.Add(time.Minute), jobs)
 			if err != nil {
@@ -527,7 +525,7 @@ func TestClaimOccurrence_Concurrent(t *testing.T) {
 				won++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wins.Wait()
 
@@ -746,16 +744,14 @@ func TestMigrate_ConcurrentStarts(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			s, err := Use(first.pool)
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			_ = s
-		}()
+		})
 	}
 	wg.Wait()
 	close(stop)

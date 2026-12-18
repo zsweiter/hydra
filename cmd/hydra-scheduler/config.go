@@ -17,22 +17,23 @@ import (
 )
 
 type config struct {
-	transport        *transport
-	broker           brokerConfig
-	store            string
-	syncInterval     time.Duration
-	maxData          int
-	adminAddr        string
-	catchUpBatch     int
-	window           time.Duration
-	windowLimit      int
-	fireBatch        int
-	concurrency      int
-	historyTTL       time.Duration
-	historyRevisions int
-	shutdownTimeout  time.Duration
-	pprofAddr        string
-	gateway          gatewayConfig
+	transport          *transport
+	broker             brokerConfig
+	store              string
+	syncInterval       time.Duration
+	maxData            int
+	adminAddr          string
+	catchUpBatch       int
+	window             time.Duration
+	windowLimit        int
+	fireBatch          int
+	concurrency        int
+	historyTTL         time.Duration
+	historyRevisions   int
+	payloadCacheBudget int
+	shutdownTimeout    time.Duration
+	pprofAddr          string
+	gateway            gatewayConfig
 	// ingress is where definitions come from: ingressBroker,
 	// or ingressHTTP with GATEWAY_ADDR. Never both.
 	ingress string
@@ -128,6 +129,11 @@ func loadConfig() (config, error) {
 	// 0 keeps every archived revision.
 	if cfg.historyRevisions, err = strconv.Atoi(env("HISTORY_REVISIONS", "3")); err != nil || cfg.historyRevisions < 0 {
 		return cfg, fmt.Errorf("HISTORY_REVISIONS must be a non-negative integer")
+	}
+
+	// 1 keeps only tiny payloads strongly; 0 takes the default.
+	if cfg.payloadCacheBudget, err = strconv.Atoi(env("PAYLOAD_CACHE_BYTES", "0")); err != nil || cfg.payloadCacheBudget < 0 {
+		return cfg, fmt.Errorf("PAYLOAD_CACHE_BYTES must be a non-negative integer")
 	}
 
 	cfg.broker.drain = cfg.shutdownTimeout
@@ -306,7 +312,7 @@ func warnDeprecatedEnv(log logger.Logger) {
 
 func splitList(s string) []string {
 	var out []string
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		if part = strings.TrimSpace(part); part != "" {
 			out = append(out, part)
 		}

@@ -1,8 +1,11 @@
 package scheduler
 
 import (
-	"github.com/zsweiter/hydra/domain"
+	"slices"
+
 	"time"
+
+	"github.com/zsweiter/hydra/domain"
 
 	"github.com/zsweiter/hydra/pkg/logger"
 )
@@ -88,30 +91,59 @@ func (s *Scheduler) SetDrainTimeout(d time.Duration) {
 	}
 }
 
+// SetPayloadCacheBudget sets the data budget, in bytes, of the
+// strong part of the payload cache (default
+// payloadStrongBytes). Zero or less keeps the default. Must be
+// called before Run.
+func (s *Scheduler) SetPayloadCacheBudget(n int) {
+	if n > 0 {
+		s.payloads.budgetBytes = n
+	}
+}
+
 // SetShards restricts the scheduler to the schedules of the
 // given shards (nil for all) and reloads its window if they
 // changed, which it reports. Instances sharing a storage split
 // the shards between them.
+//
+// The new view is built first and swapped in atomically
+// (copy-on-write): readers of the shards — window loads,
+// ownership checks, stats — never take a lock.
 func (s *Scheduler) SetShards(shards []int) bool {
-	var set *[domain.ShardCount]bool
+	view := new(shardView)
 	if shards != nil {
-		set = new([domain.ShardCount]bool)
+		// A copy: the caller owns its slice.
+		view.shards = slices.Clone(shards)
+		set := new([domain.ShardCount]bool)
 		for _, sh := range shards {
 			set[sh] = true
 		}
+		view.set = set
 	}
 
-	s.mu.Lock()
-	changed := s.shardSet != set && (s.shardSet == nil || set == nil || *s.shardSet != *set)
-	s.shards = shards
-	s.shardSet = set
-	s.mu.Unlock()
-
-	if changed {
+	old := s.shard.Swap(view)
+	if !sameOwnership(old, view) {
 		select {
 		case s.reloadChan <- struct{}{}:
 		default:
 		}
+		return true
 	}
-	return changed
+	return false
+}
+
+// sameOwnership reports whether two views own the same shards:
+// a view without an explicit set (nil, as after New) and one
+// built from SetShards(nil) both own every shard.
+func sameOwnership(a, b *shardView) bool {
+	aExplicit, bExplicit := a != nil && a.set != nil, b != nil && b.set != nil
+	if aExplicit != bExplicit {
+		return false
+	}
+
+	if !aExplicit {
+		return true
+	}
+
+	return *a.set == *b.set
 }

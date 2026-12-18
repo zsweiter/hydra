@@ -1,16 +1,16 @@
 module github.com/zsweiter/hydra/cmd/hydra-scheduler
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/nats-io/nats.go v1.54.0
 	github.com/redis/go-redis/v9 v9.7.1
-	github.com/zsweiter/hydra v0.3.0
-	github.com/zsweiter/hydra/broker/nats v0.3.0
-	github.com/zsweiter/hydra/gateway/http v0.3.0
-	github.com/zsweiter/hydra/storage/postgres v0.3.0
-	github.com/zsweiter/hydra/storage/redis v0.3.0
-	github.com/zsweiter/hydra/storage/sqlite v0.3.0
+	github.com/zsweiter/hydra v0.3.1
+	github.com/zsweiter/hydra/broker/nats v0.3.1
+	github.com/zsweiter/hydra/gateway/http v0.3.1
+	github.com/zsweiter/hydra/storage/postgres v0.3.1
+	github.com/zsweiter/hydra/storage/redis v0.3.1
+	github.com/zsweiter/hydra/storage/sqlite v0.3.1
 )
 
 require (

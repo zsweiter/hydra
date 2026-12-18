@@ -1,4 +1,4 @@
-.PHONY: help fmt lint fix test test-all test-integration bench bench-stores loadtest \
+.PHONY: help install-tools fmt lint fix vet vuln test test-all test-integration bench bench-stores loadtest \
 	fuzz e2e e2e-redis e2e-cluster e2e-ackflow e2e-transport bench-scheduler bench-save bench-compare \
 	scheduler scheduler-binaries scheduler-images clean
 
@@ -7,7 +7,7 @@ MODULES := . storage/sqlite storage/redis storage/postgres broker/nats gateway/h
 # hydra-scheduler build settings. One binary and image per store
 # (redis also covers Valkey and Dragonfly). aarch64 is arm64 in
 # Go and Docker platform names.
-VERSION    ?= 0.3.0
+VERSION    ?= 0.3.1
 IMAGE      ?= hydra-scheduler
 STORES     ?= sqlite redis postgres
 PLATFORMS  ?= linux/amd64,linux/arm64
@@ -26,6 +26,8 @@ help:
 	@echo "make scheduler-images     multi-arch images per store, $(IMAGE):$(VERSION)-<store>[-http]; PUSH=1 pushes them"
 	@echo "                          STORES, PLATFORMS, VERSION and IMAGE can be overridden"
 	@echo "make test | test-all | test-integration | bench | fmt | lint | fix | clean"
+	@echo "make install-tools        air (live reload), golangci-lint and govulncheck into GOBIN"
+	@echo "make vet | vuln           go vet and govulncheck over every module"
 	@echo "make bench-stores         storage benchmarks on SQLite, Valkey, Dragonfly and PostgreSQL (Docker)"
 	@echo "make loadtest             fire a peak of LOADTEST schedules due at once (default 1000000)"
 	@echo "make fuzz                 run every fuzz target for FUZZTIME (default 30s) each"
@@ -40,12 +42,42 @@ fmt:
 # http too.
 LINT_MODULES := $(MODULES) tests/fuzz
 
+# Dev tools, into GOBIN: air reloads and rebuilds a Go program
+# on file changes (air-verse/air); golangci-lint is the linter
+# make lint runs; govulncheck reports reachable vulnerabilities
+# in the dependencies (make vuln). The linter and the vuln
+# checker are pinned, so CI and a developer's machine run the
+# same versions.
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOVULNCHECK_VERSION   ?= v1.11.0
+
+install-tools:
+	go install github.com/air-verse/air@latest
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+
 lint:
 	@for m in $(LINT_MODULES); do echo "lint $$m"; (cd $$m && golangci-lint run ./...) || exit 1; done
 	cd cmd/hydra-scheduler && golangci-lint run --build-tags http ./...
 
+# go fix applies its modernizations in rounds and asks for a
+# re-run with its exit status, which says nothing about real
+# failures: the rounds are bounded here, and make lint and the
+# tests are the gate.
 fix:
-	go fix ./...
+	@for m in $(LINT_MODULES); do echo "fix $$m"; (cd $$m && for i in 1 2 3; do go fix ./... || true; done); done
+	cd cmd/hydra-scheduler && for i in 1 2 3; do go fix ./... || true; done
+
+vet:
+	@for m in $(LINT_MODULES); do echo "vet $$m"; (cd $$m && go vet ./...) || exit 1; done
+	cd cmd/hydra-scheduler && go vet -tags http ./...
+
+# govulncheck checks the dependencies of every module for known
+# vulnerabilities reachable from its code (a symbol-level
+# check, not a manifest scan). Needs install-tools once.
+vuln:
+	@for m in $(LINT_MODULES); do echo "vuln $$m"; (cd $$m && govulncheck ./...) || exit 1; done
+	cd cmd/hydra-scheduler && govulncheck ./...
 
 test:
 	go test -race ./... -v -short

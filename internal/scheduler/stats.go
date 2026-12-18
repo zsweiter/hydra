@@ -61,9 +61,9 @@ type Stats struct {
 func (s *Scheduler) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	shards := len(s.shards)
-	if s.shards == nil {
-		shards = domain.ShardCount
+	shards := domain.ShardCount
+	if view := s.shard.Load(); view != nil && view.shards != nil {
+		shards = len(view.shards)
 	}
 
 	return Stats{

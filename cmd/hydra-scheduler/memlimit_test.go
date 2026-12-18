@@ -67,3 +67,26 @@ func TestCgroupMemoryLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryFraction(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want float64
+	}{
+		{"", 0.8},
+		{"0.5", 0.5},
+		{"1", 1},
+		{"0", 0.8},    // out of range: the default
+		{"1.1", 0.8},  //
+		{"-0.2", 0.8}, //
+		{"x", 0.8},    //
+		{"90", 0.8},   // a fraction, not a percentage
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			t.Setenv("MEM_LIMIT_FRACTION", tc.env)
+			if got := memoryFraction(); got != tc.want {
+				t.Fatalf("MEM_LIMIT_FRACTION=%q: got %v, want %v", tc.env, got, tc.want)
+			}
+		})
+	}
+}

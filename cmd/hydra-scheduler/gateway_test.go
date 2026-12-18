@@ -122,6 +122,21 @@ func TestStartGateway(t *testing.T) {
 		t.Fatalf("not stored: %v", err)
 	}
 
+	// HTTP/2 without TLS too, for a client that speaks it from
+	// the start (h2c); the calls above were HTTP/1.1.
+	h2c := new(http.Protocols)
+	h2c.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{Protocols: h2c}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get("http://" + addr + "/v1/ping")
+	if err != nil {
+		t.Fatalf("h2c: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.StatusCode != 200 {
+		t.Fatalf("h2c: %s %d, want HTTP/2.0 200", resp.Proto, resp.StatusCode)
+	}
+
 	var sb strings.Builder
 	gw.metrics(&sb)
 	if !strings.Contains(sb.String(), `code="201"`) {

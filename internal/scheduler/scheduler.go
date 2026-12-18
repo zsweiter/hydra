@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"sync"
+	"sync/atomic"
 
 	"time"
 
@@ -13,6 +14,13 @@ import (
 	"github.com/zsweiter/hydra/pkg/logger"
 	"github.com/zsweiter/hydra/storage"
 )
+
+// shardView is the immutable snapshot of the shards one
+// instance owns. shards nil (as does set) is every shard.
+type shardView struct {
+	shards []int
+	set    *[domain.ShardCount]bool
+}
 
 // misfireGrace is how late an occurrence may fire and still
 // count as on time rather than as a misfire.
@@ -99,16 +107,20 @@ type Scheduler struct {
 	badRulesMu sync.Mutex
 	badRules   map[string]time.Time
 
-	// mu guards the heaps, entries and shards.
+	// mu guards the heaps, entries and firing.
 	mu      sync.Mutex
 	heap    *ScheduleHeap
 	backlog *BacklogHeap
 	entries map[string]*HeapEntry // by schedule ID, in either heap
 	// firing holds the IDs of the batch being fired, out of the
 	// heaps until they are pushed back or forgotten.
-	firing   map[string]struct{}
-	shards   []int // owned shards, nil for all
-	shardSet *[domain.ShardCount]bool
+	firing map[string]struct{}
+
+	// shard is the immutable snapshot of the shards this
+	// instance owns: replaced on membership changes (see
+	// SetShards), read lock-free by every window load and
+	// ownership check. nil, as after New, is every shard.
+	shard atomic.Pointer[shardView]
 
 	// horizon is how far the loaded window reaches: every
 	// owned active schedule due by then is in a heap. An
@@ -128,10 +140,9 @@ type Scheduler struct {
 	resyncChan chan struct{}
 	reloadChan chan struct{}
 
-	// events is an unbounded queue drained by Run: a burst of
+	// events is a lock-free queue drained by Run: a burst of
 	// schedule changes must never be dropped.
-	eventsMu sync.Mutex
-	events   []Event
+	events eventQueue
 
 	// maxAttempts is applied to generated jobs, which would
 	// otherwise be dead-lettered on their first failure.
@@ -165,7 +176,7 @@ type Scheduler struct {
 // The signal callback is invoked whenever the Scheduler
 // stores new jobs, so the Dispatcher can be woken up.
 func New(s storage.ScheduleStore, signal SignalFunc) *Scheduler {
-	return &Scheduler{
+	sched := &Scheduler{
 		storage: s,
 		signal:  signal,
 		direct:  func(domain.QueueName) DirectFunc { return nil },
@@ -187,6 +198,9 @@ func New(s storage.ScheduleStore, signal SignalFunc) *Scheduler {
 		outbox:       true,
 		log:          logger.Nop(),
 	}
+
+	sched.payloads = newPayloadCache()
+	return sched
 }
 
 // Signal wakes the Scheduler to re-evaluate its heap.

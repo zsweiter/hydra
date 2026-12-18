@@ -1,16 +1,23 @@
 package natsbroker
 
 import (
+	"maps"
 	"slices"
-	"sync"
 	"sync/atomic"
 )
 
 // Health reports whether Consume is consuming every stream.
 // Its zero value is ready to use.
+//
+// The down set is copy-on-write: a write (a stream going up or
+// down, rare) publishes a fresh immutable map behind an atomic
+// pointer, so the readers — every /readyz probe and metrics
+// scrape — never take a lock. Producers retry the swap if
+// another one won first; the last one wins, which is the
+// intended outcome: every set() names the stream's full state,
+// not a delta.
 type Health struct {
-	mu       sync.Mutex
-	down     map[string]bool
+	down     atomic.Pointer[map[string]bool]
 	restarts atomic.Int64
 	workers  atomic.Int64
 
@@ -22,29 +29,41 @@ func (h *Health) set(stream string, consuming bool) {
 	if h == nil {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.down == nil {
-		h.down = map[string]bool{}
-	}
 
-	if consuming {
-		delete(h.down, stream)
-	} else {
-		h.down[stream] = true
+	for {
+		cur := h.down.Load()
+		next := make(map[string]bool, 8)
+		if cur != nil {
+			maps.Copy(next, *cur)
+		}
+		if consuming {
+			delete(next, stream)
+		} else {
+			next[stream] = true
+		}
+
+		if h.down.CompareAndSwap(cur, &next) {
+			return
+		}
 	}
 }
 
 // Down returns the streams not being consumed: not created
 // yet, or whose consumer is being recreated.
 func (h *Health) Down() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var down []string
-	for name := range h.down {
-		down = append(down, name)
+	if h == nil {
+		return nil
 	}
 
+	cur := h.down.Load()
+	if cur == nil || len(*cur) == 0 {
+		return nil
+	}
+
+	down := make([]string, 0, len(*cur))
+	for name := range *cur {
+		down = append(down, name)
+	}
 	slices.Sort(down)
 	return down
 }

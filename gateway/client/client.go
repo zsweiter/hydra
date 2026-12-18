@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -35,6 +36,12 @@ const (
 // list stays well under it.
 const maxResponse = 64 << 20
 
+// idleConns is how many connections to the gateway the default
+// HTTP client keeps open between calls: as many concurrent calls
+// as this reuse one each. http.DefaultClient keeps 2, so more
+// concurrent callers than that open a connection per call.
+const idleConns = 64
+
 // Scheduler is a hydra scheduler, reached through its HTTP
 // gateway (an embedded queue served as a microservice, or
 // hydra-scheduler's -http images) or through the broker
@@ -46,6 +53,7 @@ type Scheduler struct {
 	// HTTP.
 	base      string // scheme://host[/base path], without a trailing slash
 	hc        *http.Client
+	ownHC     bool // the default client: Close closes its idle connections
 	auth      func(*http.Request, []byte) error
 	userAgent string
 	now       func() time.Time
@@ -75,7 +83,6 @@ type Option func(*Scheduler) error
 // it when done.
 func Connect(ctx context.Context, opts ...Option) (*Scheduler, error) {
 	c := &Scheduler{
-		hc:        http.DefaultClient,
 		userAgent: "hydra-client",
 		now:       time.Now,
 		prefix:    "schedule.",
@@ -87,6 +94,10 @@ func Connect(ctx context.Context, opts ...Option) (*Scheduler, error) {
 		if err := opt(c); err != nil {
 			return nil, err
 		}
+	}
+
+	if c.hc == nil {
+		c.hc, c.ownHC = newHTTPClient(), true
 	}
 
 	if err := c.bootstrap(ctx); err != nil {
@@ -115,9 +126,22 @@ func WithGateway(baseURL string) Option {
 	}
 }
 
+// newHTTPClient is the default HTTP client: http.DefaultTransport's
+// settings (proxy from the environment, HTTP/2 over TLS when the
+// gateway offers it, HTTP/1.1 otherwise) with idleConns
+// connections kept open.
+func newHTTPClient() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = idleConns
+	t.MaxIdleConnsPerHost = idleConns
+	return &http.Client{Transport: t}
+}
+
 // WithHTTPClient sets the HTTP client: timeouts, proxies, and a
 // client certificate for gateways that map them to users
-// (verify_and_map).
+// (verify_and_map). Without it, the client keeps up to 64
+// connections to the gateway open between calls, and speaks
+// HTTP/2 over TLS when the gateway offers it, HTTP/1.1 otherwise.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Scheduler) error {
 		if hc == nil {
@@ -212,10 +236,12 @@ func WithCreds(creds []byte) Option {
 		if tok = strings.TrimSpace(tok); tok == "" {
 			return errors.New("hydra client: creds: no user JWT")
 		}
+
 		kp, err := nkeys.ParseDecoratedUserNKey(creds)
 		if err != nil {
 			return fmt.Errorf("hydra client: creds: %w", err)
 		}
+
 		return WithKeyPair(kp, tok)(c)
 	}
 }
@@ -227,6 +253,7 @@ func WithCredsFile(path string) Option {
 		if err != nil {
 			return fmt.Errorf("hydra client: creds: %w", err)
 		}
+
 		return WithCreds(creds)(c)
 	}
 }
@@ -304,9 +331,7 @@ func (c *Scheduler) do(ctx context.Context, req request, out any) (int, error) {
 		r.Body, r.ContentLength = http.NoBody, 0
 	}
 
-	for k, v := range req.header {
-		r.Header[k] = v
-	}
+	maps.Copy(r.Header, req.header)
 
 	if req.contentType != "" {
 		r.Header.Set("Content-Type", req.contentType)

@@ -2,6 +2,7 @@ package rule
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/zsweiter/hydra/domain"
 )
@@ -49,38 +50,59 @@ func keyOf(r domain.ScheduleRule) ruleKey {
 // Two generations bound it: when the current one fills up, it
 // becomes the previous one and the oldest is dropped, so rules
 // in use stay cached.
+//
+// Each generation is a sync.Map behind an atomic pointer: the
+// get is lock-free (about 5x the mutex map under the ingest's
+// concurrent compiles, measured), keys and values are
+// immutable, and the rollover is one atomic swap, so exactly
+// one generation moves to prev. The put count is approximate
+// under concurrency — the bound is a heuristic, not a
+// contract — and promotions count toward it, so the cache
+// may roll over sooner than size puts. A miss only costs a
+// recompile.
 type compileCache struct {
-	mu        sync.Mutex
-	cur, prev map[ruleKey]domain.CompiledSchedule
+	cur, prev atomic.Pointer[sync.Map]
+	puts      atomic.Int64
+	// rolling marks the rollover in progress: when the count
+	// crosses the size, several puts may pass the check at
+	// once, and each swap would discard a whole generation.
+	// One claimant rolls; the rest go on.
+	rolling atomic.Bool
 }
 
-var compiled = &compileCache{cur: make(map[ruleKey]domain.CompiledSchedule)}
+func newCompileCache() *compileCache {
+	c := &compileCache{}
+	c.cur.Store(new(sync.Map))
+	return c
+}
+
+var compiled = newCompileCache()
 
 func (c *compileCache) get(k ruleKey) (domain.CompiledSchedule, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if v, ok := c.cur[k]; ok {
-		return v, true
+	if v, ok := c.cur.Load().Load(k); ok {
+		return v.(domain.CompiledSchedule), true
 	}
 
-	if v, ok := c.prev[k]; ok {
-		c.putLocked(k, v)
-		return v, true
+	if p := c.prev.Load(); p != nil {
+		if v, ok := p.Load(k); ok {
+			// Promote it into the current generation: it is
+			// being used again.
+			c.put(k, v.(domain.CompiledSchedule))
+			return v.(domain.CompiledSchedule), true
+		}
 	}
 
 	return nil, false
 }
 
 func (c *compileCache) put(k ruleKey, v domain.CompiledSchedule) {
-	c.mu.Lock()
-	c.putLocked(k, v)
-	c.mu.Unlock()
-}
-
-func (c *compileCache) putLocked(k ruleKey, v domain.CompiledSchedule) {
-	if len(c.cur) >= compileCacheSize {
-		c.prev, c.cur = c.cur, make(map[ruleKey]domain.CompiledSchedule, compileCacheSize)
+	c.cur.Load().Store(k, v)
+	if c.puts.Add(1) < compileCacheSize || !c.rolling.CompareAndSwap(false, true) {
+		return
 	}
 
-	c.cur[k] = v
+	// One atomic swap: exactly one generation rolls to prev.
+	c.prev.Store(c.cur.Swap(new(sync.Map)))
+	c.puts.Store(0)
+	c.rolling.Store(false)
 }

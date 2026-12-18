@@ -91,53 +91,96 @@ func TestPayloadCacheByRevision(t *testing.T) {
 	}
 }
 
-// The cache is bounded in bytes, not only in entries: a
-// generation holding more data than its budget rolls over, so
-// the payloads in the cache never add up to much more than
-// twice the budget, whatever their size.
-func TestPayloadCacheByteBudget(t *testing.T) {
-	old := payloadCacheBytes
-	payloadCacheBytes = 300
-	t.Cleanup(func() { payloadCacheBytes = old })
+// The strong part of the cache is LRU by bytes: storing past
+// its budget evicts the least recently used payloads. Their
+// weak entries survive, so a payload nobody uses costs the GC
+// nothing, and one used again is filled from its weak entry.
+func TestPayloadCacheLRUByBytes(t *testing.T) {
+	var c payloadCache
+	c.budgetBytes, c.budgetEntries = 250, 100
 
 	updated := time.Now().Add(-time.Minute)
-	var c payloadCache
+	fill := func(sch *domain.JobSchedule, id string) *domain.JobSchedule {
+		sch.ID, sch.UpdatedAt, sch.Version = id, updated, 1
+		return sch
+	}
+
 	c.store("a", payload{updatedAt: updated, version: 1, data: make([]byte, 100)})
 	c.store("b", payload{data: make([]byte, 100)})
-	if c.curBytes != 200 || len(c.cur) != 2 {
-		t.Fatalf("after 2 stores: %d bytes in %d entries", c.curBytes, len(c.cur))
+	if c.bytes != 200 || len(c.strong) != 2 {
+		t.Fatalf("after 2 stores: %d bytes in %d entries", c.bytes, len(c.strong))
 	}
-	// 300 bytes fill the budget exactly: still one generation.
 	c.store("c", payload{data: make([]byte, 100)})
-	if len(c.cur) != 3 || c.curBytes != 300 || len(c.prev) != 0 {
-		t.Fatalf("third store rotated early: cur %d entries %d bytes, prev %d", len(c.cur), c.curBytes, len(c.prev))
+	// 300 bytes do not fit: the oldest (a) leaves strong, and
+	// its weak entry stays.
+	if got := strongIDs(&c); len(got) != 2 || got[0] != "b" || c.weak["a"].Value() == nil {
+		t.Fatalf("after c: strong %v, weak a: %v", got, c.weak["a"].Value())
 	}
-	// One more payload rolls the generation: cur holds the
-	// newcomer alone, prev holds the three.
 	c.store("d", payload{data: make([]byte, 100)})
-	if len(c.cur) != 1 || c.curBytes != 100 || len(c.prev) != 3 {
-		t.Fatalf("after rollover: cur %d entries %d bytes, prev %d entries", len(c.cur), c.curBytes, len(c.prev))
+	if got := strongIDs(&c); len(got) != 2 || got[0] != "c" {
+		t.Fatalf("after d: strong %v", got)
 	}
-	// A payload already in this generation only moves its bytes.
+
+	// A payload already cached only moves its bytes.
 	c.store("d", payload{data: make([]byte, 50)})
-	if len(c.cur) != 1 || c.curBytes != 50 {
-		t.Fatalf("re-store: %d entries %d bytes, want 1 entry and 50 bytes", len(c.cur), c.curBytes)
+	if c.bytes != 150 {
+		t.Fatalf("re-store: %d bytes, want 150", c.bytes)
 	}
-	// Dropping releases its bytes.
+	// Dropping releases its bytes and both entries.
 	c.drop("d")
-	if len(c.cur) != 0 || c.curBytes != 0 {
-		t.Fatalf("after drop: %d entries %d bytes", len(c.cur), c.curBytes)
+	if c.bytes != 100 || len(c.strong) != 1 {
+		t.Fatalf("after drop: %d bytes, %d entries", c.bytes, len(c.strong))
 	}
-	// Promotion from prev re-enters the accounting.
-	c.store("e", payload{updatedAt: updated, version: 1, data: make([]byte, 100)})
-	if len(c.cur) != 1 || c.curBytes != 100 {
-		t.Fatalf("after e: %d entries %d bytes", len(c.cur), c.curBytes)
+
+	// Filling from the weak entry resurrects it into strong.
+	sch := fill(&domain.JobSchedule{}, "a")
+	if !c.fill(sch) || len(sch.Data) != 100 {
+		t.Fatalf("fill from weak: %v, data %d", sch, len(sch.Data))
 	}
-	sch := domain.JobSchedule{ID: "a", UpdatedAt: updated, Version: 1}
-	if !c.fill(&sch) || len(sch.Data) != 100 {
-		t.Fatalf("fill from prev: %v, data %d", sch, len(sch.Data))
+	if got := strongIDs(&c); len(got) != 2 || got[0] != "c" || got[1] != "a" {
+		t.Fatalf("after resurrection: strong %v", got)
 	}
-	if len(c.cur) != 2 || c.curBytes != 200 {
-		t.Fatalf("after promotion: %d entries %d bytes, want 2 entries and 200 bytes", len(c.cur), c.curBytes)
+
+	// The stale revision leaves strong, and a matching weak
+	// entry can still fill.
+	newer := updated.Add(time.Minute)
+	c.store("a", payload{updatedAt: newer, version: 2, data: make([]byte, 100)})
+	stale := &domain.JobSchedule{ID: "a", UpdatedAt: newer, Version: 2}
+	if !c.fill(stale) {
+		t.Fatal("fill the new revision: not cached")
 	}
+	if c.fill(fill(&domain.JobSchedule{}, "b")) {
+		t.Fatal("b was evicted from strong: must not fill")
+	}
+}
+
+// A payload bigger than the whole budget is never held
+// strongly: it costs only its weak entry.
+func TestPayloadCacheOversize(t *testing.T) {
+	var c payloadCache
+	c.budgetBytes, c.budgetEntries = 64, 100
+
+	updated := time.Now().Add(-time.Minute)
+	c.store("big", payload{updatedAt: updated, version: 1, data: make([]byte, 1000)})
+	if len(c.strong) != 0 || c.bytes != 0 {
+		t.Fatalf("oversize payload cached: %d entries, %d bytes", len(c.strong), c.bytes)
+	}
+	sch := &domain.JobSchedule{ID: "big", UpdatedAt: updated, Version: 1}
+	if !c.fill(sch) || len(sch.Data) != 1000 {
+		t.Fatalf("fill from weak: %v, data %d", sch, len(sch.Data))
+	}
+	// Weakness is bounded by the budget, not by us, so it
+	// stays empty here.
+	if _, ok := c.strong["big"]; ok {
+		t.Fatal("resurrection must not cache an oversize payload")
+	}
+}
+
+// strongIDs lists the ids in the strong LRU, oldest first.
+func strongIDs(c *payloadCache) []string {
+	var ids []string
+	for el := c.order.Front(); el != nil; el = el.Next() {
+		ids = append(ids, el.Value.(*strongPayload).id)
+	}
+	return ids
 }

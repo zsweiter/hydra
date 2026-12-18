@@ -142,17 +142,23 @@ func WithPingWait(d time.Duration) Option {
 func (c *Scheduler) Transport() Transport { return c.transport }
 
 // Close closes the connection to the broker it opened, after
-// flushing what is buffered. Over HTTP it does nothing.
+// flushing what is buffered, and the idle connections of its
+// default HTTP client (not those of WithHTTPClient's).
 func (c *Scheduler) Close() error {
+	if c.ownHC {
+		c.hc.CloseIdleConnections()
+	}
 	if c.nc == nil || !c.ownConn {
 		return nil
 	}
+
 	return c.nc.Drain()
 }
 
 // bootstrap picks the transport and connects.
 func (c *Scheduler) bootstrap(ctx context.Context) error {
 	hasGateway, hasNATS := c.base != "", c.natsURL != "" || c.nc != nil
+
 	switch c.want {
 	case TransportHTTP:
 		if !hasGateway {
@@ -183,6 +189,7 @@ func (c *Scheduler) bootstrap(ctx context.Context) error {
 	if !hasNATS || ctx.Err() != nil {
 		return fmt.Errorf("hydra client: the gateway at %s does not answer: %w", c.base, err)
 	}
+
 	// No gateway: the scheduler takes definitions from the broker.
 	return c.connectNATS()
 }
@@ -237,10 +244,12 @@ func (c *Scheduler) connectNATS() error {
 		if c.natsAuth != nil {
 			opts = append(opts, c.natsAuth)
 		}
+
 		nc, err := nats.Connect(c.natsURL, append(opts, c.natsOpts...)...)
 		if err != nil {
 			return fmt.Errorf("hydra client: connect to nats: %w", err)
 		}
+
 		c.nc, c.ownConn = nc, true
 	}
 
@@ -249,10 +258,12 @@ func (c *Scheduler) connectNATS() error {
 		_ = c.Close() // the jetstream error is the one to report
 		return fmt.Errorf("hydra client: jetstream: %w", err)
 	}
+
 	c.publish = func(ctx context.Context, m *nats.Msg) error {
 		_, err := js.PublishMsg(ctx, m)
 		return err
 	}
+
 	c.transport = TransportNATS
 	return nil
 }

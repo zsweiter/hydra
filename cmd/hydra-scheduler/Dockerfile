@@ -13,7 +13,7 @@
 # versa) instead of under QEMU emulation.
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.6.1 AS xx
 
-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 COPY --from=xx / /
 RUN apk add --no-cache clang lld ca-certificates
 
@@ -32,6 +32,9 @@ ARG HTTP=0
 # Extra build tags, e.g. pprof for the profiler (left out of
 # release images).
 ARG EXTRA_TAGS=""
+# A default.pgo at the context root (a CPU profile of a real
+# run, see make bench-scheduler) drives PGO: better inlining of
+# the hot paths. Without it the build is the same as before.
 
 # timetzdata embeds the zone database (scratch has none and
 # recurrence_timezone needs it). ZONEINFO=/dir (or a zip) at run
@@ -44,6 +47,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     set -e; \
     tags="timetzdata netgo osusergo hydra_scheduler $STORE $EXTRA_TAGS"; \
     name="hydra-scheduler-$STORE"; \
+    pgo=""; if [ -f default.pgo ]; then pgo="-pgo=default.pgo"; fi; \
     case "$HTTP" in \
       0) ;; \
       1) tags="$tags http"; name="$name-http" ;; \
@@ -56,7 +60,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       redis|postgres) export CGO_ENABLED=0 ;; \
       *) echo "unknown STORE '$STORE' (sqlite, redis, postgres)"; exit 1 ;; \
     esac; \
-    xx-go build -trimpath -tags "$tags" -ldflags "$ldflags" \
+    xx-go build -trimpath $pgo -tags "$tags" -ldflags "$ldflags" \
       -o /out/$name ./cmd/hydra-scheduler; \
     xx-verify --static /out/$name; \
     ln /out/$name /out/hydra-scheduler
@@ -98,7 +102,7 @@ EXPOSE 8080
 # The binary probes itself: no extra tool in the image. Healthy
 # means working, so `depends_on: condition: service_healthy`
 # waits until the scheduler consumes and delivers.
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
+HEALTHCHECK --interval=60s --timeout=3s --start-period=10s \
     CMD ["/hydra-scheduler", "probe", "-healthy"]
 
 WORKDIR /data

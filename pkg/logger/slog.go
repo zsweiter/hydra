@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"time"
 )
 
 // NewSlog adapts a *slog.Logger, so hydra logs through the
@@ -47,10 +48,38 @@ func (s *slogLogger) WithContext(ctx context.Context) Logger {
 }
 
 func attrs(fields []Fields) []any {
-	var out []any
+	// Sized once: a map of fields is one entry per key, and
+	// growing a slice of Attr boxes allocates again per call.
+	n := 0
+	for _, f := range fields {
+		n += len(f)
+	}
+	out := make([]any, 0, n)
 	for _, f := range fields {
 		for k, v := range f {
-			out = append(out, slog.Any(k, v))
+			// Typed constructors skip slog.Any's boxing path.
+			var a slog.Attr
+			switch v := v.(type) {
+			case string:
+				a = slog.String(k, v)
+			case int:
+				a = slog.Int(k, v)
+			case int64:
+				a = slog.Int64(k, v)
+			case uint64:
+				a = slog.Uint64(k, v)
+			case float64:
+				a = slog.Float64(k, v)
+			case bool:
+				a = slog.Bool(k, v)
+			case time.Time:
+				a = slog.Time(k, v)
+			case time.Duration:
+				a = slog.Duration(k, v)
+			default:
+				a = slog.Any(k, v)
+			}
+			out = append(out, a)
 		}
 	}
 	return out

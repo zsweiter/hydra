@@ -95,16 +95,21 @@ func TestPayloadsAsPatches(t *testing.T) {
 }
 
 // TestNoOsExecImports sweeps the whole repository for os/exec
-// imports outside examples and this test suite: today Hydra is
-// clean, and this guard makes "just run this" features a review
-// blocker instead of a silent RCE surface.
+// imports outside examples, the e2e drivers and this test
+// suite: the drivers launch the binaries under test, which is
+// what exec is for; nothing shipped (cmd, internal, bridge,
+// storage, gateway, broker, domain, contract, pkg) may. This
+// guard makes "just run this" features a review blocker
+// instead of a silent RCE surface.
 func TestNoOsExecImports(t *testing.T) {
 	root := "../.."
 	fset := token.NewFileSet()
 	skip := map[string]bool{
 		"examples": true, ".git": true, "node_modules": true,
 		"testdata": true, "cetest": true, "fuzz": true, "clients": true,
+		"e2e": true,
 	}
+
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

@@ -96,16 +96,16 @@ func Consume(ctx context.Context, js jetstream.JetStream, cfg Config, h Handler)
 	defer streams.Wait()
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
 	for _, name := range cfg.Streams {
 		c, err := startStream(streamCtx, js, name, cfg, dispatch, bar, nil)
 		if err != nil {
 			return err
 		}
-		streams.Add(1)
-		go func() {
-			defer streams.Done()
+
+		streams.Go(func() {
 			supervise(streamCtx, c)
-		}()
+		})
 	}
 
 	<-ctx.Done()
@@ -196,10 +196,12 @@ func startStream(ctx context.Context, js jetstream.JetStream, name string, cfg C
 		js: js, name: name, cfg: cfg, dispatch: dispatch, bar: bar, log: log,
 		created: created, seen: time.Now(), check: make(chan struct{}, 1),
 	}
+
 	c.cc, err = cons.Consume(dispatch, jetstream.ConsumeErrHandler(c.onError))
 	if err != nil {
 		return nil, fmt.Errorf("stream %s: consume: %w", name, err)
 	}
+
 	cfg.Health.set(name, true)
 	log.Info("consuming", logger.Fields{"subjects": filters, "deliver": consumerCfg.DeliverPolicy.String()})
 	return c, nil
@@ -238,6 +240,7 @@ func supervise(ctx context.Context, c *consumption) {
 		if err == nil || ctx.Err() != nil {
 			continue
 		}
+
 		c.cc.Stop()
 		c.cfg.Health.set(c.name, false)
 		c.log.Warn("consumer lost, creating it again", logger.Fields{"error": err.Error()})
@@ -401,7 +404,11 @@ func (s *slot) work(ctx context.Context, cfg Config, h Handler, bar *barrier) {
 		// no messages for the GC.
 		clear(batch)
 		clear(valid)
-		clear(msgs)
+		for i := range msgs {
+			releaseHeader(msgs[i].Header)
+			msgs[i] = bridge.Message{}
+		}
+
 		idle.Reset(cfg.IdleTimeout)
 	}
 }
@@ -445,11 +452,13 @@ func waitForStream(ctx context.Context, js jetstream.JetStream, name string, log
 		}
 
 		log.Info("waiting for stream", logger.Fields{"retry_in": delay.String()})
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(delay):
 		}
+
 		delay = min(delay*2, 10*time.Second)
 	}
 }
@@ -498,6 +507,12 @@ func subjectsCollide(a, b string) bool {
 	}
 }
 
+// headerPool recycles the header maps of inbound messages: one
+// map per message is the biggest allocation of the ingest path.
+// Handle is synchronous, so nothing reads a message's header
+// once its batch was handled.
+var headerPool = sync.Pool{New: func() any { return make(bridge.Header, 8) }}
+
 // toMessage converts a JetStream message. Nats-* headers are
 // transport controls (dedup id, expectations) and are not
 // carried over to occurrences.
@@ -510,7 +525,8 @@ func toMessage(m jetstream.Msg) (bridge.Message, error) {
 	// The bridge only reads inbound headers, so their values
 	// are shared with the NATS message instead of copied.
 	src := m.Headers()
-	header := make(bridge.Header, len(src))
+	header := headerPool.Get().(bridge.Header)
+	clear(header)
 	for k, v := range src {
 		if strings.HasPrefix(k, "Nats-") {
 			continue
@@ -532,4 +548,14 @@ func toMessage(m jetstream.Msg) (bridge.Message, error) {
 		// back between two changes of one schedule.
 		Version: meta.Timestamp.UnixNano(),
 	}, nil
+}
+
+// releaseHeader returns a message's header map to the pool.
+// Call it once nothing reads the message any more: Handle is
+// synchronous, so that is when its batch was handled.
+func releaseHeader(h bridge.Header) {
+	if h != nil {
+		clear(h)
+		headerPool.Put(h)
+	}
 }

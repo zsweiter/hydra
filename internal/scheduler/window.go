@@ -57,14 +57,11 @@ func (s *Scheduler) forget(scheduleID string) {
 	s.mu.Unlock()
 }
 
+// owns reports whether scheduleID's shard is owned: it reads
+// the shard view lock-free, so it may run on any goroutine.
 func (s *Scheduler) owns(scheduleID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ownsLocked(scheduleID)
-}
-
-func (s *Scheduler) ownsLocked(scheduleID string) bool {
-	return s.shardSet == nil || s.shardSet[domain.ScheduleShard(scheduleID)]
+	view := s.shard.Load()
+	return view == nil || view.set == nil || view.set[domain.ScheduleShard(scheduleID)]
 }
 
 func (s *Scheduler) compile(sch *domain.JobSchedule) (domain.CompiledSchedule, bool) {
@@ -85,8 +82,13 @@ func (s *Scheduler) compile(sch *domain.JobSchedule) (domain.CompiledSchedule, b
 }
 
 // maxBadRules bounds the revisions remembered by firstBadRule;
-// past it they are forgotten and logged again.
-const maxBadRules = 10_000
+// past it they are forgotten and logged again. badRuleKeep is
+// how long a revision is remembered: older ones are dropped
+// first, so a rule fixed long ago does not crowd the rest.
+const (
+	maxBadRules = 10_000
+	badRuleKeep = 7 * 24 * time.Hour
+)
 
 // firstBadRule reports whether the rule of this revision of sch
 // failed to compile for the first time.
@@ -97,8 +99,23 @@ func (s *Scheduler) firstBadRule(sch *domain.JobSchedule) bool {
 		return false
 	}
 
-	if s.badRules == nil || len(s.badRules) >= maxBadRules {
+	if s.badRules == nil {
 		s.badRules = make(map[string]time.Time)
+	}
+
+	if len(s.badRules) >= maxBadRules {
+		// Full: forget the revisions that have been bad for
+		// longer than badRuleKeep, and only if that frees
+		// nothing, start over (they are logged again).
+		cutoff := sch.UpdatedAt.Add(-badRuleKeep)
+		for id, at := range s.badRules {
+			if at.Before(cutoff) {
+				delete(s.badRules, id)
+			}
+		}
+		if len(s.badRules) >= maxBadRules {
+			s.badRules = make(map[string]time.Time)
+		}
 	}
 
 	s.badRules[sch.ID] = sch.UpdatedAt
@@ -137,10 +154,15 @@ func (s *Scheduler) entryFor(sch *domain.JobSchedule, old *HeapEntry) *HeapEntry
 	return e
 }
 
+// shardFilter returns the owned shards for a window load, or
+// nil for every shard. The view is immutable, so the slice is
+// safe to hand out.
 func (s *Scheduler) shardFilter() []int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.shards
+	view := s.shard.Load()
+	if view == nil {
+		return nil
+	}
+	return view.shards
 }
 
 // reload replaces the heaps with the owned active schedules

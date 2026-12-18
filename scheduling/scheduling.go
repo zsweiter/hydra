@@ -73,6 +73,14 @@ type Config struct {
 	// past it, its occurrences are fired again later. Default
 	// 5s; negative abandons it at once.
 	DrainTimeout time.Duration
+
+	// PayloadCacheBudget is the data budget, in bytes, of the
+	// strong part of the payload cache: the payloads of the
+	// schedules firing recently are read again without a store
+	// round trip. Past the budget they are kept only weakly,
+	// reclaimed by the GC when unused. Zero takes the default
+	// (16 MiB).
+	PayloadCacheBudget int
 }
 
 // Service is a running scheduler.
@@ -108,6 +116,9 @@ func New(cfg Config) (*Service, error) {
 	sched.SetLogger(cfg.Logger)
 	if cfg.DrainTimeout != 0 {
 		sched.SetDrainTimeout(max(cfg.DrainTimeout, 0))
+	}
+	if cfg.PayloadCacheBudget != 0 {
+		sched.SetPayloadCacheBudget(cfg.PayloadCacheBudget)
 	}
 
 	id, err := domain.New()

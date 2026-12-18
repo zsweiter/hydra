@@ -1,11 +1,11 @@
 module github.com/zsweiter/hydra/examples
 
-go 1.27.3
+go 1.27.5
 
 require (
-	github.com/zsweiter/hydra v0.3.0
-	github.com/zsweiter/hydra/gateway/client v0.3.0
-	github.com/zsweiter/hydra/gateway/http v0.3.0
+	github.com/zsweiter/hydra v0.3.1
+	github.com/zsweiter/hydra/gateway/client v0.3.1
+	github.com/zsweiter/hydra/gateway/http v0.3.1
 )
 
 require (

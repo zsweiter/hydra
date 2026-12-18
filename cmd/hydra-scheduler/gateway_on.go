@@ -64,6 +64,14 @@ func startGateway(ctx context.Context, cfg config, b *bridge.Bridge, store stora
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 
+	// HTTP/1.1 and HTTP/2 on the same port: over TLS the client
+	// picks one when connecting (ALPN); without TLS, HTTP/2 only
+	// for a client that speaks it from the start (h2c).
+	srv.Protocols = new(http.Protocols)
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetHTTP2(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
+
 	if g.clientCA != "" {
 		pem, err := os.ReadFile(g.clientCA)
 		if err != nil {

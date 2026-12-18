@@ -1,8 +1,8 @@
 module github.com/zsweiter/hydra/tests/fuzz
 
-go 1.27.3
+go 1.27.5
 
-require github.com/zsweiter/hydra v0.3.0
+require github.com/zsweiter/hydra v0.3.1
 
 require (
 	github.com/oklog/ulid/v2 v2.1.1 // indirect

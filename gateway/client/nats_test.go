@@ -250,8 +250,7 @@ func TestNATSRefusals(t *testing.T) {
 func second[T any](_ T, err error) error { return err }
 
 func fieldOf(err error) string {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e.Field
 	}
 	return ""
